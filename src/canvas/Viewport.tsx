@@ -1023,6 +1023,29 @@ export const Viewport: React.FC<ViewportProps> = ({
           onSelectChange(new Set([e1.id, hit.id]));
           return;
         }
+        // Circle/Arc <-> Line -> Circle-edge (nearest quadrant) to Line clearance distance!
+        const pairLine = e1.type === 'line' ? e1 : hit && hit.type === 'line' ? hit : null;
+        const pairCir =
+          e1.type === 'circle' || e1.type === 'arc'
+            ? e1
+            : hit && (hit.type === 'circle' || hit.type === 'arc')
+              ? hit
+              : null;
+        if (pairLine && pairCir) {
+          const isVertEdge = Math.abs(pairLine.x2 - pairLine.x1) < Math.abs(pairLine.y2 - pairLine.y1);
+          const qKind = isVertEdge
+            ? pairCir.cx <= (pairLine.x1 + pairLine.x2) * 0.5
+              ? 'quadE'
+              : 'quadW'
+            : pairCir.cy <= (pairLine.y1 + pairLine.y2) * 0.5
+              ? 'quadN'
+              : 'quadS';
+          const ref1: PointRef = { entityId: pairLine.id, kind: 'start' };
+          const ref2: PointRef = { entityId: pairCir.id, kind: qKind };
+          setDrawSession({ points: [], pointRefs: [], dimPointRefs: [ref1, ref2] });
+          onSelectChange(new Set([pairLine.id, pairCir.id]));
+          return;
+        }
         // Otherwise place single-entity dimension at pulled cursor wp!
         const dimId = genId('dim');
         if (e1.type === 'circle' || e1.type === 'arc') {

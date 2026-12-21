@@ -317,4 +317,34 @@ describe('SolidCAD Native DXF Read/Write', () => {
     expect(m.area).toBeCloseTo(1000, 2);
     expect(m.perimeter).toBeCloseTo(130, 2);
   });
+
+  it('constrains circle rim (quadN/quadE) clearance distance to fixed edges without resizing diameter', () => {
+    const topEdge: LineEntity = { id: 'top', type: 'line', layer: '中心线', x1: 0, y1: 60, x2: 100, y2: 60, fixed: true, construction: true };
+    const rightEdge: LineEntity = { id: 'right', type: 'line', layer: '中心线', x1: 100, y1: 0, x2: 100, y2: 60, fixed: true, construction: true };
+    const cir: CircleEntity = { id: 'c1', type: 'circle', layer: '轮廓线', cx: 70, cy: 40, r: 7.5 };
+    const cons = [
+      { id: 'cd', type: 'diameter' as const, entityIds: ['c1'], value: 15 },
+      {
+        id: 'dy',
+        type: 'distanceY' as const,
+        entityIds: ['top', 'c1'],
+        pointRefs: [{ entityId: 'top', kind: 'start' as const }, { entityId: 'c1', kind: 'quadN' as const }],
+        value: 5,
+      },
+      {
+        id: 'dx',
+        type: 'distanceX' as const,
+        entityIds: ['right', 'c1'],
+        pointRefs: [{ entityId: 'right', kind: 'start' as const }, { entityId: 'c1', kind: 'quadE' as const }],
+        value: 4,
+      },
+    ];
+    const solved = solveConstraints([topEdge, rightEdge, cir], cons);
+    const cSolved = solved.entities.find((e) => e.id === 'c1') as CircleEntity;
+    expect(cSolved.r).toBeCloseTo(7.5, 3);
+    // Top rim (cy + r) should be 5mm below topEdge (y = 60) => cy = 60 - 5 - 7.5 = 47.5
+    expect(60 - (cSolved.cy + cSolved.r)).toBeCloseTo(5, 2);
+    // Right rim (cx + r) should be 4mm left of rightEdge (x = 100) => cx = 100 - 4 - 7.5 = 88.5
+    expect(100 - (cSolved.cx + cSolved.r)).toBeCloseTo(4, 2);
+  });
 });

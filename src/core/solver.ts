@@ -153,10 +153,20 @@ function getPtFromX(
     return { x: (x[i] + x[i + 2]) * 0.5, y: (x[i + 1] + x[i + 3]) * 0.5 };
   }
   if (ent.type === 'circle') {
+    const r = Math.abs(x[i + 2]);
+    if (ref.kind === 'quadN') return { x: x[i], y: x[i + 1] + r };
+    if (ref.kind === 'quadS') return { x: x[i], y: x[i + 1] - r };
+    if (ref.kind === 'quadE') return { x: x[i] + r, y: x[i + 1] };
+    if (ref.kind === 'quadW') return { x: x[i] - r, y: x[i + 1] };
     return { x: x[i], y: x[i + 1] };
   }
   if (ent.type === 'arc') {
+    const r = Math.abs(x[i + 2]);
     if (ref.kind === 'center') return { x: x[i], y: x[i + 1] };
+    if (ref.kind === 'quadN') return { x: x[i], y: x[i + 1] + r };
+    if (ref.kind === 'quadS') return { x: x[i], y: x[i + 1] - r };
+    if (ref.kind === 'quadE') return { x: x[i] + r, y: x[i + 1] };
+    if (ref.kind === 'quadW') return { x: x[i] - r, y: x[i + 1] };
     if (ref.kind === 'start') {
       return { x: x[i] + x[i + 2] * Math.cos(x[i + 3]), y: x[i + 1] + x[i + 2] * Math.sin(x[i + 3]) };
     }
@@ -319,10 +329,25 @@ function evalResiduals(
         if (c.type === 'distance') {
           out.push({ constraintId: c.id, value: Math.hypot(b.x - a.x, b.y - a.y) - c.value });
         } else if (c.type === 'distanceX') {
-          const sign = x0 ? (b.x - a.x >= 0 ? 1 : -1) : 1;
-          out.push({ constraintId: c.id, value: Math.abs(b.x - a.x) - c.value * Math.abs(sign) });
+          let s = b.x - a.x >= 0 ? 1 : -1;
+          if (c.pointRefs && c.pointRefs.length >= 2) {
+            const a0 = getPtFromX(x0, layout, entityMap, c.pointRefs[0]);
+            const b0 = getPtFromX(x0, layout, entityMap, c.pointRefs[1]);
+            if (a0 && b0 && Math.abs(b0.x - a0.x) > 1e-6) {
+              s = b0.x >= a0.x ? 1 : -1;
+            }
+          }
+          out.push({ constraintId: c.id, value: (b.x - a.x) * s - c.value });
         } else {
-          out.push({ constraintId: c.id, value: Math.abs(b.y - a.y) - c.value });
+          let s = b.y - a.y >= 0 ? 1 : -1;
+          if (c.pointRefs && c.pointRefs.length >= 2) {
+            const a0 = getPtFromX(x0, layout, entityMap, c.pointRefs[0]);
+            const b0 = getPtFromX(x0, layout, entityMap, c.pointRefs[1]);
+            if (a0 && b0 && Math.abs(b0.y - a0.y) > 1e-6) {
+              s = b0.y >= a0.y ? 1 : -1;
+            }
+          }
+          out.push({ constraintId: c.id, value: (b.y - a.y) * s - c.value });
         }
       }
     } else if (c.type === 'radius' && c.value !== undefined) {
@@ -358,10 +383,26 @@ function evalResiduals(
     }
   }
 
-  // Tiny regularization towards initial state so under-defined geometry moves minimally
+  // Tiny regularization towards initial state so under-defined geometry moves minimally.
+  // For circles/arcs WITHOUT explicit radius/diameter/equal constraints, give radius higher stiffness
+  // so circle-edge distance constraints translate cx/cy instead of resizing r.
+  const radiusConstrainedIds = new Set<string>();
+  for (const c of constraints) {
+    if (c.type === 'radius' || c.type === 'diameter' || c.type === 'equal') {
+      for (const eid of c.entityIds) radiusConstrainedIds.add(eid);
+    }
+  }
+  const radiusVarIndices = new Set<number>();
+  for (const [eid, ent] of entityMap) {
+    if ((ent.type === 'circle' || ent.type === 'arc') && !radiusConstrainedIds.has(eid)) {
+      const idx = layout.entityIndex.get(eid);
+      if (idx !== undefined) radiusVarIndices.add(idx + 2);
+    }
+  }
   for (let i = 0; i < x.length; i++) {
     if (!layout.fixedVars.has(i)) {
-      out.push({ constraintId: '__reg__', value: (x[i] - x0[i]) * 1e-4 });
+      const w = radiusVarIndices.has(i) ? 1e-2 : 1e-4;
+      out.push({ constraintId: '__reg__', value: (x[i] - x0[i]) * w });
     }
   }
 

@@ -6,7 +6,7 @@ import { MeshPayload, SketchPlane } from '../core/cad3d';
 import { CadEntity, CircleEntity, Constraint, DimensionEntity, LineEntity, PointRef, ToolId, Vec2, genId } from '../core/types';
 import { createRectangleBundle } from '../core/sketchHelpers';
 import { findClosedContours } from '../core/contours';
-import { arcPoint, dist, distToEntity, distToSegment, sampleSplinePoints } from '../core/math';
+import { arcPoint, dist, distToEntity, distToSegment, resolvePointRef, sampleSplinePoints } from '../core/math';
 
 export interface PreviewExtrude3D {
   face: SelectedFace3D;
@@ -318,7 +318,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const [cursorLocal, setCursorLocal] = useState<Vec2 | null>(null);
   const [liveReadout, setLiveReadout] = useState<string>('');
   const [dimBadges, setDimBadges] = useState<Array<{ dim: DimensionEntity; sx: number; sy: number; text: string }>>([]);
-  const [dimFirstPick, setDimFirstPick] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null>(null);
+  const [dimFirstPick, setDimFirstPick] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null>(null);
 
   const solidRefEdges = React.useMemo(
     () => extractCoplanarSolidEdges(mesh, selectedFace),
@@ -606,11 +606,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             }
           }
 
-          const pick: { kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null =
+          const pick: { kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null =
             bestSketch && (!bestSolidEdge || bestSketch.d <= bestSolidEdge.d)
-              ? { kind: 'sketch', entity: bestSketch.ent }
+              ? { kind: 'sketch', entity: bestSketch.ent, pickPt: pt }
               : bestSolidEdge
-                ? { kind: 'solidEdge', entity: bestSolidEdge.ent }
+                ? { kind: 'solidEdge', entity: bestSolidEdge.ent, pickPt: pt }
                 : null;
 
           const rect = renderer.domElement.getBoundingClientRect();
@@ -681,62 +681,181 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             return;
           }
 
-          // Step 3: Two distinct picks (e.g. 3D Solid Edge <-> Sketch Circle/Line, or Sketch <-> Sketch)!
-          const solidPick = first.kind === 'solidEdge' ? first.entity : pick.kind === 'solidEdge' ? pick.entity : null;
-          const sketchPick = first.kind === 'sketch' ? first.entity : pick.kind === 'sketch' ? pick.entity : null;
-
-          if (solidPick && solidPick.type === 'line' && sketchPick) {
-            // Materialize a fixed construction reference line along the 3D solid edge so solver can drive distance from it!
-            const refLine: LineEntity = {
-              ...solidPick,
-              id: genId('ref'),
-              fixed: true,
-              construction: true,
-              layer: '中心线',
+          // Step 3: Two distinct picks — supports:
+          //   (A) 3D Solid Edge <-> Sketch Circle/Arc/Line/Point
+          //   (B) Sketch Line (including existing refLine / rect edge) <-> Sketch Circle/Arc/Line/Point
+          //   (C) Circle/Arc <-> Circle/Arc
+          // When picking a Circle/Arc + Line/Edge: clicking near the circle rim measures CIRCLE-EDGE clearance (quadN/S/E/W)!
+          const findOrCreateRefLine = (edge: LineEntity): { line: LineEntity; isNew: boolean } => {
+            const existing = sketchEntitiesRef.current.find(
+              (se): se is LineEntity =>
+                se.type === 'line' &&
+                Boolean(se.fixed && se.construction) &&
+                ((Math.hypot(se.x1 - edge.x1, se.y1 - edge.y1) < 0.2 && Math.hypot(se.x2 - edge.x2, se.y2 - edge.y2) < 0.2) ||
+                  (Math.hypot(se.x1 - edge.x2, se.y1 - edge.y2) < 0.2 && Math.hypot(se.x2 - edge.x1, se.y2 - edge.y1) < 0.2))
+            );
+            if (existing) return { line: existing, isNew: false };
+            return {
+              line: {
+                ...edge,
+                id: genId('ref'),
+                fixed: true,
+                construction: true,
+                layer: '中心线',
+              },
+              isNew: true,
             };
-            const skPtRef: PointRef =
-              sketchPick.type === 'circle' || sketchPick.type === 'arc'
-                ? { entityId: sketchPick.id, kind: 'center' }
-                : sketchPick.type === 'point'
-                  ? { entityId: sketchPick.id, kind: 'point' }
-                  : { entityId: sketchPick.id, kind: 'start' };
-            const skPos: Vec2 =
-              sketchPick.type === 'circle' || sketchPick.type === 'arc'
-                ? { x: sketchPick.cx, y: sketchPick.cy }
-                : sketchPick.type === 'point'
-                  ? { x: sketchPick.x, y: sketchPick.y }
-                  : sketchPick.type === 'line'
-                    ? { x: sketchPick.x1, y: sketchPick.y1 }
-                    : pt;
+          };
+
+          const pickA = first;
+          const pickB = pick;
+
+          // Identify (linePick, otherPick) pair regardless of click order
+          let linePick: { kind: 'sketch' | 'solidEdge'; entity: LineEntity; pickPt: Vec2 } | null = null;
+          let otherPick: { kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null = null;
+
+          if (pickA.kind === 'solidEdge' && pickA.entity.type === 'line' && pickB.kind === 'sketch') {
+            linePick = { kind: 'solidEdge', entity: pickA.entity, pickPt: pickA.pickPt };
+            otherPick = pickB;
+          } else if (pickB.kind === 'solidEdge' && pickB.entity.type === 'line' && pickA.kind === 'sketch') {
+            linePick = { kind: 'solidEdge', entity: pickB.entity, pickPt: pickB.pickPt };
+            otherPick = pickA;
+          } else if (pickA.entity.type === 'line' && pickB.entity.type !== 'line') {
+            linePick = { kind: pickA.kind, entity: pickA.entity, pickPt: pickA.pickPt };
+            otherPick = pickB;
+          } else if (pickB.entity.type === 'line' && pickA.entity.type !== 'line') {
+            linePick = { kind: pickB.kind, entity: pickB.entity, pickPt: pickB.pickPt };
+            otherPick = pickA;
+          } else if (pickA.entity.type === 'line' && pickB.entity.type === 'line') {
+            // Two lines (e.g. parallel sketch lines or existing refLine + sketch line)
+            linePick = { kind: pickA.kind, entity: pickA.entity, pickPt: pickA.pickPt };
+            otherPick = pickB;
+          }
+
+          if (linePick && otherPick) {
+            const addedEnts: CadEntity[] = [];
+            let refLine: LineEntity;
+            if (linePick.kind === 'solidEdge') {
+              const res = findOrCreateRefLine(linePick.entity);
+              refLine = res.line;
+              if (res.isNew) addedEnts.push(refLine);
+            } else {
+              refLine = linePick.entity;
+            }
 
             const isVertEdge = Math.abs(refLine.x2 - refLine.x1) < Math.abs(refLine.y2 - refLine.y1);
             const dimKind = isVertEdge ? 'horizontal' : 'vertical';
             const conType = isVertEdge ? 'distanceX' : 'distanceY';
+            const refPtRef: PointRef = { entityId: refLine.id, kind: 'start' };
+
+            let skPtRef: PointRef;
+            let skPos: Vec2;
+            let isRimMode = false;
+
+            if (otherPick.entity.type === 'circle' || otherPick.entity.type === 'arc') {
+              const cir = otherPick.entity;
+              const dFromCenter = Math.hypot(otherPick.pickPt.x - cir.cx, otherPick.pickPt.y - cir.cy);
+              // Clicking on the circle rim (not right on the center) measures exact circle-edge clearance!
+              if (dFromCenter >= cir.r * 0.35) {
+                isRimMode = true;
+                if (isVertEdge) {
+                  const edgeX = (refLine.x1 + refLine.x2) * 0.5;
+                  const kind = cir.cx <= edgeX ? 'quadE' : 'quadW';
+                  skPtRef = { entityId: cir.id, kind };
+                  skPos = { x: kind === 'quadE' ? cir.cx + cir.r : cir.cx - cir.r, y: cir.cy };
+                } else {
+                  const edgeY = (refLine.y1 + refLine.y2) * 0.5;
+                  const kind = cir.cy <= edgeY ? 'quadN' : 'quadS';
+                  skPtRef = { entityId: cir.id, kind };
+                  skPos = { x: cir.cx, y: kind === 'quadN' ? cir.cy + cir.r : cir.cy - cir.r };
+                }
+              } else {
+                skPtRef = { entityId: cir.id, kind: 'center' };
+                skPos = { x: cir.cx, y: cir.cy };
+              }
+            } else if (otherPick.entity.type === 'point') {
+              skPtRef = { entityId: otherPick.entity.id, kind: 'point' };
+              skPos = { x: otherPick.entity.x, y: otherPick.entity.y };
+            } else if (otherPick.entity.type === 'line') {
+              skPtRef = { entityId: otherPick.entity.id, kind: 'start' };
+              skPos = { x: otherPick.entity.x1, y: otherPick.entity.y1 };
+            } else {
+              setDimFirstPick(null);
+              return;
+            }
+
             const val = isVertEdge ? Math.abs(skPos.x - refLine.x1) : Math.abs(skPos.y - refLine.y1);
             const dimId = genId('dim');
-            const refPtRef: PointRef = { entityId: refLine.id, kind: 'start' };
+            const labelPos: Vec2 = isVertEdge
+              ? { x: (refLine.x1 + skPos.x) * 0.5, y: skPos.y }
+              : { x: skPos.x, y: (refLine.y1 + skPos.y) * 0.5 };
 
             const dim: DimensionEntity = {
               id: dimId,
               type: 'dimension',
               layer: '尺寸标注',
               dimKind,
-              entityIds: [refLine.id, sketchPick.id],
+              entityIds: [refLine.id, otherPick.entity.id],
               pointRefs: [refPtRef, skPtRef],
               value: val,
               driving: true,
-              offsetX: (refLine.x1 + skPos.x) * 0.5,
-              offsetY: (refLine.y1 + skPos.y) * 0.5,
+              offsetX: labelPos.x,
+              offsetY: labelPos.y,
             };
             const con: Constraint = {
               id: genId('c'),
               type: conType,
-              entityIds: [refLine.id, sketchPick.id],
+              entityIds: [refLine.id, otherPick.entity.id],
               pointRefs: [refPtRef, skPtRef],
               value: val,
               dimensionId: dimId,
             };
-            callbacksRef.current.onAddSketchBundle([refLine, dim], [con], '已添加相对 3D 实体棱边的定位尺寸');
+            addedEnts.push(dim);
+            callbacksRef.current.onAddSketchBundle(
+              addedEnts,
+              [con],
+              isRimMode ? '已添加圆边到边线的净距约束' : '已添加相对边线的定位尺寸'
+            );
+            callbacksRef.current.onEditDimension(dim, sp);
+          } else if (
+            (pickA.entity.type === 'circle' || pickA.entity.type === 'arc') &&
+            (pickB.entity.type === 'circle' || pickB.entity.type === 'arc')
+          ) {
+            // Circle <-> Circle center distance
+            const cA = pickA.entity;
+            const cB = pickB.entity;
+            const dx = Math.abs(cB.cx - cA.cx);
+            const dy = Math.abs(cB.cy - cA.cy);
+            const isHoriz = dx >= dy;
+            const dimKind = isHoriz ? 'horizontal' : 'vertical';
+            const conType = isHoriz ? 'distanceX' : 'distanceY';
+            const val = isHoriz ? dx : dy;
+            const dimId = genId('dim');
+            const pRefs: PointRef[] = [
+              { entityId: cA.id, kind: 'center' },
+              { entityId: cB.id, kind: 'center' },
+            ];
+            const dim: DimensionEntity = {
+              id: dimId,
+              type: 'dimension',
+              layer: '尺寸标注',
+              dimKind,
+              entityIds: [cA.id, cB.id],
+              pointRefs: pRefs,
+              value: val,
+              driving: true,
+              offsetX: (cA.cx + cB.cx) * 0.5,
+              offsetY: (cA.cy + cB.cy) * 0.5,
+            };
+            const con: Constraint = {
+              id: genId('c'),
+              type: conType,
+              entityIds: [cA.id, cB.id],
+              pointRefs: pRefs,
+              value: val,
+              dimensionId: dimId,
+            };
+            callbacksRef.current.onAddSketchBundle([dim], [con], '已添加两圆心定位尺寸');
             callbacksRef.current.onEditDimension(dim, sp);
           }
           setDimFirstPick(null);
@@ -987,6 +1106,26 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
     }
     for (const ent of sketchEntities) {
+      if (ent.type === 'dimension' && ent.pointRefs && ent.pointRefs.length >= 2) {
+        const p1 = resolvePointRef(sketchEntities, ent.pointRefs[0]);
+        const p2 = resolvePointRef(sketchEntities, ent.pointRefs[1]);
+        if (p1 && p2) {
+          const a =
+            ent.dimKind === 'horizontal'
+              ? { x: p1.x, y: p2.y }
+              : ent.dimKind === 'vertical'
+                ? { x: p2.x, y: p1.y }
+                : p1;
+          const pts3 = [
+            localTo3D(a.x, a.y, selectedFace, 0.14),
+            localTo3D(p2.x, p2.y, selectedFace, 0.14),
+          ];
+          const geo = new THREE.BufferGeometry().setFromPoints(pts3);
+          const mat = new THREE.LineBasicMaterial({ color: 0x22c55e, linewidth: 2 });
+          sg.add(new THREE.Line(geo, mat));
+        }
+        continue;
+      }
       const pts = buildEntity3DLinePoints(ent, selectedFace);
       if (pts.length < 2) continue;
       const isSel = selectedIds.has(ent.id);

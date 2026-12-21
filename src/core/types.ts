@@ -72,7 +72,7 @@ export interface TextEntity extends BaseEntity {
   rotation: number; // degrees
 }
 
-export type PointKind = 'start' | 'end' | 'center' | 'mid' | 'point';
+export type PointKind = 'start' | 'end' | 'center' | 'mid' | 'point' | 'quadN' | 'quadS' | 'quadE' | 'quadW';
 
 export interface PointRef {
   entityId: string;

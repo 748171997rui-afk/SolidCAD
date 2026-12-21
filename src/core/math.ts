@@ -54,8 +54,16 @@ export function getEntityPoint(entity: CadEntity, kind: PointKind): Vec2 | null 
     }
   } else if (entity.type === 'circle') {
     if (kind === 'center') return { x: entity.cx, y: entity.cy };
+    if (kind === 'quadN') return { x: entity.cx, y: entity.cy + entity.r };
+    if (kind === 'quadS') return { x: entity.cx, y: entity.cy - entity.r };
+    if (kind === 'quadE') return { x: entity.cx + entity.r, y: entity.cy };
+    if (kind === 'quadW') return { x: entity.cx - entity.r, y: entity.cy };
   } else if (entity.type === 'arc') {
     if (kind === 'center') return { x: entity.cx, y: entity.cy };
+    if (kind === 'quadN') return { x: entity.cx, y: entity.cy + entity.r };
+    if (kind === 'quadS') return { x: entity.cx, y: entity.cy - entity.r };
+    if (kind === 'quadE') return { x: entity.cx + entity.r, y: entity.cy };
+    if (kind === 'quadW') return { x: entity.cx - entity.r, y: entity.cy };
     if (kind === 'start') return arcPoint(entity, entity.startAngle);
     if (kind === 'end') return arcPoint(entity, entity.endAngle);
     if (kind === 'mid') return arcMidPoint(entity);
