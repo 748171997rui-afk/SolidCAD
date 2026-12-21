@@ -24,6 +24,10 @@ import {
   Crosshair,
   Type,
   Layers,
+  Box,
+  PenTool,
+  Download,
+  Trash2,
   FolderOpen,
   Save,
   Printer,
@@ -38,6 +42,15 @@ import {
 import { ToolId } from '../core/types';
 
 interface RibbonProps {
+  workspaceMode: '2d' | '3d';
+  onChangeMode: (m: '2d' | '3d') => void;
+  featureCount3d: number;
+  hasSolid3d: boolean;
+  onQuick3DAction: (kind: 'extrudeBoss' | 'extrudeCut' | 'revolveBoss' | 'fillet3d' | 'chamfer3d' | 'shell3d') => void;
+  onGenerate3Views: () => void;
+  onExportStep: () => void;
+  onExportStl: () => void;
+  onClearSketch: () => void;
   activeTool: ToolId;
   onSelectTool: (t: ToolId) => void;
   onNew: () => void;
@@ -105,6 +118,15 @@ const MODIFY_TOOLS: ToolDef[] = [
 ];
 
 export const Ribbon: React.FC<RibbonProps> = ({
+  workspaceMode,
+  onChangeMode,
+  featureCount3d,
+  hasSolid3d,
+  onQuick3DAction,
+  onGenerate3Views,
+  onExportStep,
+  onExportStl,
+  onClearSketch,
   activeTool,
   onSelectTool,
   onNew,
@@ -141,6 +163,22 @@ export const Ribbon: React.FC<RibbonProps> = ({
             {fileName}
             {dirty ? ' *' : ''}
           </span>
+          <div className="mode-switch">
+            <button
+              className={workspaceMode === '2d' ? 'active' : ''}
+              onClick={() => onChangeMode('2d')}
+              title="2D 工程图纸与参数化草图"
+            >
+              <PenTool size={13} /> 图纸
+            </button>
+            <button
+              className={workspaceMode === '3d' ? 'active' : ''}
+              onClick={() => onChangeMode('3d')}
+              title="3D 实体建模（原地选面画图、拉伸、切除、旋转）"
+            >
+              <Box size={13} /> 3D 实体{featureCount3d > 0 ? ` (${featureCount3d})` : ''}
+            </button>
+          </div>
         </div>
 
         <div className="quick-actions">
@@ -212,7 +250,8 @@ export const Ribbon: React.FC<RibbonProps> = ({
         </div>
       </div>
 
-      {/* SOLIDWORKS CommandManager Tool Strip */}
+      {/* SOLIDWORKS CommandManager Tool Strip (2D Sketch Mode) */}
+      {workspaceMode === '2d' && (
       <div className="ribbon-tools">
         <div className="tool-group">
           <div className="tool-group-items">
@@ -251,7 +290,119 @@ export const Ribbon: React.FC<RibbonProps> = ({
           </div>
           <div className="tool-group-title">标注与修改</div>
         </div>
+
+        <div className="ribbon-divider" />
+
+        <div className="tool-group">
+          <div className="tool-group-items">
+            <button className="tbtn tbtn-3d" onClick={() => onQuick3DAction('extrudeBoss')} title="将选中（或全部）封闭轮廓直接拉伸为 3D 实体">
+              <span className="tbtn-icon"><Box size={15} /></span>
+              <span className="tbtn-label">拉伸凸台</span>
+            </button>
+            <button className="tbtn tbtn-3d-cut" disabled={!hasSolid3d} onClick={() => onQuick3DAction('extrudeCut')} title="将选中（或全部）封闭轮廓直接拉伸切除">
+              <span className="tbtn-icon"><Scissors size={15} /></span>
+              <span className="tbtn-label">拉伸切除</span>
+            </button>
+            <button className="tbtn tbtn-3d" onClick={() => onQuick3DAction('revolveBoss')} title="将封闭轮廓绕中心线旋转 360°">
+              <span className="tbtn-icon"><RotateCw size={15} /></span>
+              <span className="tbtn-label">旋转凸台</span>
+            </button>
+            <button className="tbtn" onClick={() => onChangeMode('3d')} title="进入 3D 实体视角继续选面画图">
+              <span className="tbtn-icon"><Orbit size={15} /></span>
+              <span className="tbtn-label">3D 视角</span>
+            </button>
+          </div>
+          <div className="tool-group-title">3D 实体</div>
+        </div>
       </div>
+      )}
+
+      {/* 3D Solid Modeling Ribbon (In-Place 3D Face Sketch + 3D Features) */}
+      {workspaceMode === '3d' && (
+      <div className="ribbon-tools">
+        <div className="tool-group">
+          <div className="tool-group-items">
+            <button className="tbtn tbtn-3d" onClick={() => onQuick3DAction('extrudeBoss')} title="拉伸选中轮廓（或当前面全部封闭轮廓）">
+              <span className="tbtn-icon"><Box size={15} /></span>
+              <span className="tbtn-label">拉伸凸台</span>
+            </button>
+            <button className="tbtn tbtn-3d-cut" disabled={!hasSolid3d} onClick={() => onQuick3DAction('extrudeCut')} title="从当前面往实体内拉伸切除">
+              <span className="tbtn-icon"><Scissors size={15} /></span>
+              <span className="tbtn-label">拉伸切除</span>
+            </button>
+            <button className="tbtn tbtn-3d" onClick={() => onQuick3DAction('revolveBoss')} title="绕中心线旋转 360°">
+              <span className="tbtn-icon"><RotateCw size={15} /></span>
+              <span className="tbtn-label">旋转凸台</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={() => onQuick3DAction('fillet3d')} title="3D 边倒圆角">
+              <span className="tbtn-icon"><CornerUpRight size={15} /></span>
+              <span className="tbtn-label">3D 倒圆角</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={() => onQuick3DAction('chamfer3d')} title="3D 边倒斜角">
+              <span className="tbtn-icon"><Slash size={15} /></span>
+              <span className="tbtn-label">3D 倒斜角</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={() => onQuick3DAction('shell3d')} title="选中开口面进行 3D 抽壳">
+              <span className="tbtn-icon"><Box size={15} /></span>
+              <span className="tbtn-label">3D 抽壳</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={onGenerate3Views} title="一键投影生成国标 2D 三视图（含隐藏虚线）">
+              <span className="tbtn-icon"><Grid2x2 size={15} /></span>
+              <span className="tbtn-label">生成三视图</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={onExportStep} title="导出工业级 .STEP 实体">
+              <span className="tbtn-icon"><Download size={15} /></span>
+              <span className="tbtn-label">导出 STEP</span>
+            </button>
+            <button className="tbtn" disabled={!hasSolid3d} onClick={onExportStl} title="导出 3D 打印 .STL">
+              <span className="tbtn-icon"><Download size={15} /></span>
+              <span className="tbtn-label">导出 STL</span>
+            </button>
+          </div>
+          <div className="tool-group-title">3D 特征</div>
+        </div>
+
+        <div className="ribbon-divider" />
+
+        <div className="tool-group">
+          <div className="tool-group-items">
+            <button className={`tbtn ${activeTool === 'select' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('select')} title="单击实体任意面切换草图面，或点选局部草图线">
+              <span className="tbtn-icon"><MousePointer2 size={15} /></span>
+              <span className="tbtn-label">选面/选择</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'line' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('line')} title="直接在当前 3D 实体面上画直线">
+              <span className="tbtn-icon"><Minus size={15} /></span>
+              <span className="tbtn-label">面上直线</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'rect' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('rect')} title="直接在当前 3D 实体面上画矩形">
+              <span className="tbtn-icon"><Square size={15} /></span>
+              <span className="tbtn-label">面上矩形</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'centerRect' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('centerRect')} title="直接在当前 3D 实体面上画中心矩形">
+              <span className="tbtn-icon"><Maximize2 size={15} /></span>
+              <span className="tbtn-label">中心矩形</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'circle' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('circle')} title="直接在当前 3D 实体面上画圆">
+              <span className="tbtn-icon"><Circle size={15} /></span>
+              <span className="tbtn-label">面上画圆</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'centerline' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('centerline')} title="在当前 3D 面上画旋转中心线">
+              <span className="tbtn-icon"><Slash size={15} /></span>
+              <span className="tbtn-label">中心线</span>
+            </button>
+            <button className={`tbtn tbtn-accent ${activeTool === 'dimension' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('dimension')} title="给 3D 面上的直线或圆标注智能尺寸并实时驱动 (D)">
+              <span className="tbtn-icon"><Ruler size={15} /></span>
+              <span className="tbtn-label">智能尺寸</span>
+            </button>
+            <button className="tbtn" onClick={onClearSketch} title="清空当前面上的临时草图">
+              <span className="tbtn-icon"><Trash2 size={15} /></span>
+              <span className="tbtn-label">清空草图</span>
+            </button>
+          </div>
+          <div className="tool-group-title">3D 面上直接画草图</div>
+        </div>
+      </div>
+      )}
     </header>
   );
 };

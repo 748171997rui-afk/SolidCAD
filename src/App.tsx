@@ -27,10 +27,25 @@ import {
 import { exportDxf, hexToAci, parseDxf } from './core/dxf';
 import { PrintBounds, PrintSettings } from './core/print';
 import { createDemoPartBundle } from './core/sketchHelpers';
+import { findClosedContours } from './core/contours';
+import {
+  Feature3D,
+  Feature3DKind,
+  MeshPayload,
+  SketchPlane,
+  SolidStats,
+  exportSolidToStepBytes,
+  exportSolidToStlBytes,
+  projectSolidTo3Views,
+  rebuild3DModel,
+} from './core/cad3d';
+import type { Shape3D } from 'replicad';
 import { ViewTransform } from './canvas/renderer';
 import { MeasureInfo, ToolParams, Viewport } from './canvas/Viewport';
+import { PreviewExtrude3D, Viewport3D, SelectedFace3D } from './canvas/Viewport3D';
 import { Ribbon } from './ui/Ribbon';
 import { PropertyManager } from './ui/PropertyManager';
+import { FeaturePanel3D } from './ui/FeaturePanel3D';
 import { StatusBar } from './ui/StatusBar';
 import { PrintModal } from './ui/PrintModal';
 
@@ -56,6 +71,7 @@ interface DocTab {
   id: string;
   label: string;
   doc: CadDocument;
+  features3d: Feature3D[];
   history: CadDocument[];
   future: CadDocument[];
   dirty: boolean;
@@ -96,6 +112,7 @@ function makeNewTab(doc?: CadDocument, label?: string): DocTab {
     id: genId('tab'),
     label: name,
     doc: d,
+    features3d: [],
     history: [],
     future: [],
     dirty: false,
@@ -137,6 +154,26 @@ export const App: React.FC = () => {
   const dirty = currentTab.dirty;
 
   const [activeTool, setActiveTool] = useState<ToolId>('select');
+  const [workspaceMode, setWorkspaceMode] = useState<'2d' | '3d'>('2d');
+  const [mesh3d, setMesh3d] = useState<MeshPayload | null>(null);
+  const [stats3d, setStats3d] = useState<SolidStats | null>(null);
+  const [loading3d, setLoading3d] = useState(false);
+  const [warnings3d, setWarnings3d] = useState<string[]>([]);
+  const [selectedFace3d, setSelectedFace3d] = useState<SelectedFace3D>({
+    plane: 'XY',
+    planeOffset: 0,
+    outwardMatchesPositiveDir: true,
+    label: '前视基准面 (XY, Z=+0)',
+  });
+  const [selectedFaces3d, setSelectedFaces3d] = useState<SelectedFace3D[]>([]);
+  const [pendingFeat3d, setPendingFeat3d] = useState<{
+    kind: Feature3DKind;
+    depth: string;
+    radius: string;
+    direction: 'forward' | 'reverse' | 'symmetric';
+    throughAll: boolean;
+  } | null>(null);
+  const solid3dRef = useRef<Shape3D | null>(null);
   const [toolParams, setToolParams] = useState<ToolParams>({
     filletRadius: 10,
     chamferD1: 8,
@@ -221,6 +258,253 @@ export const App: React.FC = () => {
     () => new Set(solveInfo.conflictingConstraintIds),
     [solveInfo.conflictingConstraintIds]
   );
+
+  const sketchContourCount = useMemo(
+    () => findClosedContours(doc.entities).length,
+    [doc.entities]
+  );
+
+  // Rebuild OpenCASCADE 3D B-Rep model whenever the active tab's feature tree changes
+  useEffect(() => {
+    if (workspaceMode !== '3d' && currentTab.features3d.length === 0) return;
+    if (currentTab.features3d.length === 0) {
+      solid3dRef.current = null;
+      setMesh3d(null);
+      setStats3d(null);
+      setWarnings3d([]);
+      return;
+    }
+    let cancelled = false;
+    setLoading3d(true);
+    rebuild3DModel(currentTab.features3d)
+      .then((res) => {
+        if (cancelled) return;
+        solid3dRef.current = res.solid;
+        setMesh3d(res.mesh);
+        setStats3d(res.stats || null);
+        setWarnings3d(res.warnings);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setWarnings3d([`3D 内核错误：${err instanceof Error ? err.message : String(err)}`]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading3d(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTab.features3d, workspaceMode]);
+
+  const handleAddFeature3D = useCallback(
+    (opts: {
+      kind: Feature3DKind;
+      plane: SketchPlane;
+      planeOffset: number;
+      depth: number;
+      symmetric: boolean;
+      throughAll: boolean;
+      reverseDir: boolean;
+      radius: number;
+    }) => {
+      const names: Record<Feature3DKind, string> = {
+        extrudeBoss: '拉伸凸台',
+        extrudeCut: '拉伸切除',
+        revolveBoss: '旋转凸台',
+        fillet3d: '3D倒圆角',
+        chamfer3d: '3D倒斜角',
+        shell3d: '3D抽壳',
+      };
+      // Selected-contour extrusion: if user selected/box-selected specific entities forming closed contour(s), extrude ONLY those!
+      let sourceEntities = doc.entities;
+      if (selectedIds.size > 0 && (opts.kind === 'extrudeBoss' || opts.kind === 'extrudeCut' || opts.kind === 'revolveBoss')) {
+        const picked = doc.entities.filter((e) => selectedIds.has(e.id));
+        if (findClosedContours(picked).length > 0) {
+          sourceEntities = picked;
+        }
+      }
+
+      const targetFaces =
+        (opts.kind === 'fillet3d' || opts.kind === 'chamfer3d' || opts.kind === 'shell3d') && selectedFaces3d.length > 0
+          ? selectedFaces3d.map((f) => ({ plane: f.plane, planeOffset: f.planeOffset, label: f.label }))
+          : undefined;
+
+      const idx = currentTab.features3d.filter((f) => f.kind === opts.kind).length + 1;
+      const newFeat: Feature3D = {
+        id: genId('f3d'),
+        name: `${names[opts.kind]}${idx}`,
+        kind: opts.kind,
+        plane: opts.plane,
+        planeOffset: opts.planeOffset,
+        entities: JSON.parse(JSON.stringify(sourceEntities)),
+        depth: opts.depth,
+        symmetric: opts.symmetric,
+        throughAll: opts.throughAll,
+        reverseDir: opts.reverseDir,
+        radius: opts.radius,
+        targetFaces,
+        suppressed: false,
+      };
+      updateActiveTab((t) => ({
+        ...t,
+        dirty: true,
+        features3d: [...t.features3d, newFeat],
+        // Clear consumed sketch entities when in 3D mode so the face is clean for the next sketch
+        doc: workspaceMode === '3d' ? { ...t.doc, entities: [], constraints: [] } : t.doc,
+      }));
+      setSelectedIds(new Set());
+      if (opts.kind === 'fillet3d' || opts.kind === 'chamfer3d' || opts.kind === 'shell3d') setSelectedFaces3d([]);
+      setActiveTool('select');
+      setWorkspaceMode('3d');
+      showToast(
+        targetFaces && targetFaces.length >= 2
+          ? `已按所选 2 个面的公共边创建：${newFeat.name}`
+          : targetFaces && targetFaces.length === 1
+            ? `已按所选单面创建：${newFeat.name}`
+            : selectedIds.size > 0 && sourceEntities.length < doc.entities.length
+              ? `已按框选局部轮廓创建：${newFeat.name}`
+              : `已创建特征：${newFeat.name}`
+      );
+    },
+    [currentTab.features3d, doc.entities, selectedIds, selectedFaces3d, workspaceMode, updateActiveTab, showToast]
+  );
+
+  const handleExport3D = useCallback(
+    async (format: 'step' | 'stl') => {
+      const solid = solid3dRef.current;
+      if (!solid) {
+        showToast('当前没有可导出的 3D 实体');
+        return;
+      }
+      try {
+        const bytes =
+          format === 'step'
+            ? await exportSolidToStepBytes(solid)
+            : await exportSolidToStlBytes(solid);
+        const base = currentTab.label.replace(/\.(dxf|dwg)$/i, '') || 'SolidCAD_Part';
+        const defaultName = `${base}.${format}`;
+        if (isTauri()) {
+          const res = await tauriInvoke<{ filePath: string } | null>('save_binary_file', {
+            defaultName,
+            filterName: format === 'step' ? 'STEP 工业实体 (*.step)' : 'STL 3D 打印网格 (*.stl)',
+            ext: format,
+            data: Array.from(bytes),
+          });
+          if (res) showToast(`已导出 ${format.toUpperCase()}：${res.filePath}`);
+        } else {
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = defaultName;
+          a.click();
+          URL.revokeObjectURL(url);
+          showToast(`已导出 ${defaultName}`);
+        }
+      } catch (err) {
+        showToast(`导出 ${format.toUpperCase()} 失败：${String(err)}`);
+      }
+    },
+    [currentTab.label, showToast]
+  );
+
+  const handleGenerate3Views = useCallback(() => {
+    const solid = solid3dRef.current;
+    if (!solid) {
+      showToast('请先生成一个 3D 实体');
+      return;
+    }
+    const ents = projectSolidTo3Views(solid);
+    if (ents.length === 0) {
+      showToast('三视图投影失败');
+      return;
+    }
+    const newDoc = createInitialDoc();
+    newDoc.entities = ents;
+    const baseName = currentTab.label.replace(/\.(dxf|dwg|solidcad)$/i, '');
+    const nt: DocTab = {
+      id: genId('tab'),
+      label: `${baseName}_三视图.dxf`,
+      doc: newDoc,
+      features3d: [],
+      history: [],
+      future: [],
+      dirty: true,
+      view: computeFitTransform(ents),
+    };
+    setTabs((prev) => [...prev, nt]);
+    setActiveTabId(nt.id);
+    setWorkspaceMode('2d');
+    showToast(`已生成国标工程三视图（${ents.length} 条投影线，含可见实线与隐藏虚线）`);
+  }, [currentTab.label, showToast]);
+
+  const handleSaveProject = useCallback(async () => {
+    const payload = JSON.stringify(
+      {
+        solidcadProject: true,
+        v: 1,
+        doc,
+        features3d: currentTab.features3d,
+        selectedFace3d,
+      },
+      null,
+      2
+    );
+    const base = currentTab.label.replace(/\.(dxf|dwg|solidcad)$/i, '') || 'SolidCAD_Part';
+    const defaultName = `${base}.solidcad`;
+    try {
+      if (isTauri()) {
+        const bytes = new TextEncoder().encode(payload);
+        const res = await tauriInvoke<{ filePath: string } | null>('save_binary_file', {
+          defaultName,
+          filterName: 'SolidCAD 3D 工程 (*.solidcad)',
+          ext: 'solidcad',
+          data: Array.from(bytes),
+        });
+        if (res) {
+          updateActiveTab((t) => ({ ...t, label: extractBaseName(res.filePath), dirty: false }));
+          showToast(`已保存 3D 工程：${res.filePath}`);
+        }
+      } else {
+        const blob = new Blob([payload], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = defaultName;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast(`已导出 ${defaultName}`);
+      }
+    } catch (err) {
+      showToast(`保存工程失败：${String(err)}`);
+    }
+  }, [doc, currentTab.features3d, currentTab.label, selectedFace3d, updateActiveTab, showToast]);
+
+  // Live 3D translucent preview payload while Extrude/Cut dialog is open
+  const previewExtrude3d: PreviewExtrude3D | null = useMemo(() => {
+    if (!pendingFeat3d || (pendingFeat3d.kind !== 'extrudeBoss' && pendingFeat3d.kind !== 'extrudeCut')) {
+      return null;
+    }
+    let sourceEntities = doc.entities;
+    if (selectedIds.size > 0) {
+      const picked = doc.entities.filter((e) => selectedIds.has(e.id));
+      if (findClosedContours(picked).length > 0) sourceEntities = picked;
+    }
+    const d = pendingFeat3d.throughAll ? 200 : Math.max(0.2, parseFloat(pendingFeat3d.depth) || 20);
+    const isSym = pendingFeat3d.throughAll || pendingFeat3d.direction === 'symmetric';
+    const isRev =
+      pendingFeat3d.direction === 'reverse'
+        ? selectedFace3d.outwardMatchesPositiveDir
+        : !selectedFace3d.outwardMatchesPositiveDir;
+    return {
+      face: selectedFace3d,
+      entities: sourceEntities,
+      depth: d,
+      symmetric: isSym,
+      reverseDir: isRev,
+      isCut: pendingFeat3d.kind === 'extrudeCut',
+    };
+  }, [pendingFeat3d, doc.entities, selectedIds, selectedFace3d]);
 
   const fileName = currentTab.label;
 
@@ -406,6 +690,42 @@ export const App: React.FC = () => {
 
   const loadDxfText = useCallback(
     (content: string, filePath?: string) => {
+      if (content.trimStart().startsWith('{')) {
+        try {
+          const proj = JSON.parse(content) as {
+            solidcadProject?: boolean;
+            doc?: CadDocument;
+            features3d?: Feature3D[];
+            selectedFace3d?: SelectedFace3D;
+          };
+          if (proj.solidcadProject && proj.doc) {
+            const label = extractBaseName(filePath, '工程.solidcad');
+            const nt: DocTab = {
+              id: genId('tab'),
+              label,
+              doc: proj.doc,
+              features3d: Array.isArray(proj.features3d) ? proj.features3d : [],
+              history: [],
+              future: [],
+              dirty: false,
+              view: computeFitTransform(proj.doc.entities),
+            };
+            if (currentTab.doc.entities.length === 0 && currentTab.features3d.length === 0 && !currentTab.dirty) {
+              updateActiveTab(() => nt);
+            } else {
+              setTabs((prev) => [...prev, nt]);
+              setActiveTabId(nt.id);
+            }
+            if (proj.selectedFace3d) setSelectedFace3d(proj.selectedFace3d);
+            if (nt.features3d.length > 0) setWorkspaceMode('3d');
+            showToast(`已打开 3D 工程：${label}（${nt.features3d.length} 个特征）`);
+            return;
+          }
+        } catch {
+          // Not JSON project, fall through to DXF parser
+        }
+      }
+
       const parsed = parseDxf(content);
       parsed.filePath = filePath;
       const label = extractBaseName(filePath);
@@ -427,6 +747,7 @@ export const App: React.FC = () => {
           id: genId('tab'),
           label,
           doc: parsed,
+          features3d: [],
           history: [],
           future: [],
           dirty: false,
@@ -732,7 +1053,7 @@ export const App: React.FC = () => {
     window.__solidcadDropPaths = async (paths: string[]) => {
       for (const p of paths) {
         const lower = p.toLowerCase();
-        if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg')) continue;
+        if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg') && !lower.endsWith('.solidcad')) continue;
         try {
           const res = await tauriInvoke<{ filePath: string; content: string }>('read_cad_file', { filePath: p });
           if (res) loadDxfText(res.content, res.filePath);
@@ -870,6 +1191,47 @@ export const App: React.FC = () => {
       />
 
       <Ribbon
+        workspaceMode={workspaceMode}
+        onChangeMode={setWorkspaceMode}
+        featureCount3d={currentTab.features3d.length}
+        hasSolid3d={Boolean(mesh3d)}
+        onQuick3DAction={(kind) => {
+          if (kind === 'revolveBoss') {
+            handleAddFeature3D({
+              kind,
+              plane: selectedFace3d.plane,
+              planeOffset: selectedFace3d.planeOffset,
+              depth: 20,
+              symmetric: false,
+              throughAll: false,
+              reverseDir: false,
+              radius: 2,
+            });
+            return;
+          }
+          if (kind === 'extrudeBoss' || kind === 'extrudeCut') {
+            setWorkspaceMode('3d');
+          }
+          setPendingFeat3d({
+            kind,
+            depth: '20',
+            radius: '2',
+            direction: kind === 'extrudeCut' ? 'reverse' : 'forward',
+            throughAll: false,
+          });
+        }}
+        onGenerate3Views={handleGenerate3Views}
+        onExportStep={() => handleExport3D('step')}
+        onExportStl={() => handleExport3D('stl')}
+        onClearSketch={() => {
+          updateActiveTab((t) => ({
+            ...t,
+            history: [...t.history.slice(-49), t.doc],
+            doc: { ...t.doc, entities: [], constraints: [] },
+          }));
+          setSelectedIds(new Set());
+          showToast('已清空当前草图');
+        }}
         activeTool={activeTool}
         onSelectTool={setActiveTool}
         onNew={handleNewTab}
@@ -930,6 +1292,56 @@ export const App: React.FC = () => {
       </div>
 
       <main className="workspace">
+        {workspaceMode === '3d' ? (
+          <FeaturePanel3D
+            features={currentTab.features3d}
+            sketchContourCount={sketchContourCount}
+            hasSolid={Boolean(mesh3d)}
+            stats={stats3d}
+            rebuilding={loading3d}
+            activeSketchFace={selectedFace3d}
+            selectedFacesCount={selectedFaces3d.length}
+            onAddFeature={handleAddFeature3D}
+            onUpdateFeature={(id, patch) => {
+              updateActiveTab((t) => ({
+                ...t,
+                dirty: true,
+                features3d: t.features3d.map((f) => (f.id === id ? { ...f, ...patch } : f)),
+              }));
+            }}
+            onDeleteFeature={(id) => {
+              updateActiveTab((t) => ({
+                ...t,
+                dirty: true,
+                features3d: t.features3d.filter((f) => f.id !== id),
+              }));
+              showToast('已删除 3D 特征');
+            }}
+            onEditFeatureSketch={(feat) => {
+              updateActiveTab((t) => ({
+                ...t,
+                doc: { ...t.doc, entities: JSON.parse(JSON.stringify(feat.entities)), constraints: [] },
+                view: computeFitTransform(feat.entities),
+              }));
+              setWorkspaceMode('2d');
+              showToast(`已载入「${feat.name}」的 2D 草图`);
+            }}
+            onStartNewSketch={() => {
+              updateActiveTab((t) => ({
+                ...t,
+                history: [...t.history.slice(-49), t.doc],
+                doc: { ...t.doc, entities: [], constraints: [] },
+              }));
+              setSelectedIds(new Set());
+              setWorkspaceMode('2d');
+              showToast('已清空 2D 草图画布，画完新轮廓切回 3D 点「拉伸凸台/切除」即可');
+            }}
+            onGenerate3Views={handleGenerate3Views}
+            onSaveProject={handleSaveProject}
+            onExportStep={() => handleExport3D('step')}
+            onExportStl={() => handleExport3D('stl')}
+          />
+        ) : (
         <PropertyManager
           doc={doc}
           activeTool={activeTool}
@@ -998,8 +1410,35 @@ export const App: React.FC = () => {
             showToast('已加载示例参数化零件');
           }}
         />
+        )}
 
         <div className="canvas-stage">
+          {workspaceMode === '3d' ? (
+            <Viewport3D
+              mesh={mesh3d}
+              loading={loading3d}
+              warnings={warnings3d}
+              activeTool={activeTool}
+              sketchEntities={doc.entities}
+              selectedIds={selectedIds}
+              selectedFace={selectedFace3d}
+              selectedFaces={selectedFaces3d}
+              previewExtrude={previewExtrude3d}
+              onSelectFace={(face) => {
+                setSelectedFace3d(face);
+                showToast(`已切换草图面：${face.label}`);
+              }}
+              onSelectFacesChange={setSelectedFaces3d}
+              onSelectChange={setSelectedIds}
+              onAddSketchBundle={(addedEnts, addedCons, msg) => {
+                commitDoc([...doc.entities, ...addedEnts], [...doc.constraints, ...addedCons], msg);
+              }}
+              onEditDimension={(dim, screenPos) =>
+                setDimEdit({ dim, screenPos, inputVal: Number(dim.value.toFixed(3)).toString() })
+              }
+              onCancelTool={() => setActiveTool('select')}
+            />
+          ) : (
           <Viewport
             doc={doc}
             activeTool={activeTool}
@@ -1058,6 +1497,7 @@ export const App: React.FC = () => {
             onFitView={() => handleFitView()}
             onCancelTool={() => setActiveTool('select')}
           />
+          )}
 
           {/* Unsaved Draft Recovery Banner */}
           {recoveryDraft && (
@@ -1071,6 +1511,7 @@ export const App: React.FC = () => {
                       id: genId('tab'),
                       label: item.label,
                       doc: item.doc,
+                      features3d: [],
                       history: [],
                       future: [],
                       dirty: true,
@@ -1208,6 +1649,177 @@ export const App: React.FC = () => {
           }}
           onClose={() => setShowPrintModal(false)}
         />
+      )}
+
+      {/* Non-blocking SOLIDWORKS-style 3D Feature Confirmation Card (orbit 3D view freely to inspect yellow preview!) */}
+      {pendingFeat3d && (
+        <div className="feat3d-floating-dialog">
+          <div className="print-header">
+            <div className="print-title">
+              {pendingFeat3d.kind === 'extrudeBoss'
+                ? '拉伸凸台 — 预览与参数'
+                : pendingFeat3d.kind === 'extrudeCut'
+                  ? '拉伸切除 — 预览与参数'
+                  : pendingFeat3d.kind === 'shell3d'
+                    ? '3D 抽壳 — 设置壁厚'
+                    : pendingFeat3d.kind === 'fillet3d'
+                      ? '3D 倒圆角 — 设置半径'
+                      : '3D 倒斜角 — 设置距离'}
+            </div>
+            <button className="icon-btn" onClick={() => setPendingFeat3d(null)}>✕</button>
+          </div>
+          <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 9 }}>
+            <div className="pm-hint">
+              当前草图面：<b>{selectedFace3d.label}</b>
+              {selectedIds.size > 0 ? ` · 仅选中 ${selectedIds.size} 项` : ''}
+            </div>
+
+            {(pendingFeat3d.kind === 'extrudeBoss' || pendingFeat3d.kind === 'extrudeCut') && (
+              <>
+                <div className="pm-row">
+                  <span>方向</span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className={`qbtn ${pendingFeat3d.direction === 'forward' ? 'qbtn-primary' : ''}`}
+                      onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'forward' })}
+                    >
+                      正向 ↑
+                    </button>
+                    <button
+                      className={`qbtn ${pendingFeat3d.direction === 'reverse' ? 'qbtn-primary' : ''}`}
+                      onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'reverse' })}
+                    >
+                      反向 ↓
+                    </button>
+                    <button
+                      className={`qbtn ${pendingFeat3d.direction === 'symmetric' ? 'qbtn-primary' : ''}`}
+                      onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'symmetric' })}
+                    >
+                      对称 ↕
+                    </button>
+                  </div>
+                </div>
+
+                {pendingFeat3d.kind === 'extrudeCut' && (
+                  <label className="pm-check">
+                    <input
+                      type="checkbox"
+                      checked={pendingFeat3d.throughAll}
+                      onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, throughAll: e.target.checked })}
+                    />
+                    <span>完全贯穿切除</span>
+                  </label>
+                )}
+
+                {!pendingFeat3d.throughAll && (
+                  <label className="pm-row">
+                    <span>拉伸长度 (mm)</span>
+                    <input
+                      autoFocus
+                      type="number"
+                      min={0.1}
+                      step={5}
+                      value={pendingFeat3d.depth}
+                      onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, depth: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const d = Math.max(0.1, parseFloat(pendingFeat3d.depth) || 20);
+                          const isSym = pendingFeat3d.direction === 'symmetric';
+                          const isRev =
+                            pendingFeat3d.direction === 'reverse'
+                              ? selectedFace3d.outwardMatchesPositiveDir
+                              : !selectedFace3d.outwardMatchesPositiveDir;
+                          handleAddFeature3D({
+                            kind: pendingFeat3d.kind,
+                            plane: selectedFace3d.plane,
+                            planeOffset: selectedFace3d.planeOffset,
+                            depth: d,
+                            symmetric: isSym,
+                            throughAll: pendingFeat3d.throughAll,
+                            reverseDir: isRev,
+                            radius: 2,
+                          });
+                          setPendingFeat3d(null);
+                        } else if (e.key === 'Escape') {
+                          setPendingFeat3d(null);
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+              </>
+            )}
+
+            {(pendingFeat3d.kind === 'fillet3d' || pendingFeat3d.kind === 'chamfer3d' || pendingFeat3d.kind === 'shell3d') && (
+              <label className="pm-row">
+                <span>
+                  {pendingFeat3d.kind === 'shell3d'
+                    ? '抽壳壁厚 (mm)'
+                    : pendingFeat3d.kind === 'fillet3d'
+                      ? '圆角半径 R (mm)'
+                      : '倒角距离 C (mm)'}
+                </span>
+                <input
+                  autoFocus
+                  type="number"
+                  min={0.1}
+                  step={0.5}
+                  value={pendingFeat3d.radius}
+                  onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, radius: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const r = Math.max(0.1, parseFloat(pendingFeat3d.radius) || 2);
+                      handleAddFeature3D({
+                        kind: pendingFeat3d.kind,
+                        plane: selectedFace3d.plane,
+                        planeOffset: selectedFace3d.planeOffset,
+                        depth: 20,
+                        symmetric: false,
+                        throughAll: false,
+                        reverseDir: false,
+                        radius: r,
+                      });
+                      setPendingFeat3d(null);
+                    } else if (e.key === 'Escape') {
+                      setPendingFeat3d(null);
+                    }
+                  }}
+                />
+              </label>
+            )}
+          </div>
+          <div className="print-footer">
+            <span className="pm-hint">可拖动 3D 视图核对半透明预览</span>
+            <div className="print-footer-actions">
+              <button className="qbtn" onClick={() => setPendingFeat3d(null)}>取消</button>
+              <button
+                className="qbtn qbtn-primary"
+                onClick={() => {
+                  const d = Math.max(0.1, parseFloat(pendingFeat3d.depth) || 20);
+                  const r = Math.max(0.1, parseFloat(pendingFeat3d.radius) || 2);
+                  const isSym = pendingFeat3d.direction === 'symmetric';
+                  const isRev =
+                    pendingFeat3d.direction === 'reverse'
+                      ? selectedFace3d.outwardMatchesPositiveDir
+                      : !selectedFace3d.outwardMatchesPositiveDir;
+                  handleAddFeature3D({
+                    kind: pendingFeat3d.kind,
+                    plane: selectedFace3d.plane,
+                    planeOffset: selectedFace3d.planeOffset,
+                    depth: d,
+                    symmetric: isSym,
+                    throughAll: pendingFeat3d.throughAll,
+                    reverseDir: isRev,
+                    radius: r,
+                  });
+                  setPendingFeat3d(null);
+                }}
+              >
+                ✓ 确定
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

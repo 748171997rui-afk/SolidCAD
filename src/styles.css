@@ -194,6 +194,29 @@ html, body, #root {
   color: #7ee787;
 }
 
+.tbtn-3d {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.16);
+}
+
+.tbtn-3d:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.32);
+}
+
+.tbtn-3d-cut {
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.16);
+}
+
+.tbtn-3d-cut:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.32);
+}
+
+.tbtn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .tbtn-label {
   font-size: 11.5px;
   white-space: nowrap;
@@ -942,4 +965,276 @@ html, body, #root {
   color: #fef3c7;
   font-size: 12px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+/* 2D / 3D Mode Switcher */
+.mode-switch {
+  display: inline-flex;
+  background: #12161d;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+  margin-left: 6px;
+}
+
+.mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-switch button.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+/* 3D Viewport & FeatureManager Tree */
+.viewport3d-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #1a1f29;
+}
+
+.viewport3d-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.view3d-hud {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: rgba(20, 25, 35, 0.88);
+  border: 1px solid #334155;
+  border-radius: 8px;
+  backdrop-filter: blur(4px);
+}
+
+.view3d-hud button {
+  background: #232b3a;
+  color: #dbe4f0;
+  border: 1px solid #374357;
+  border-radius: 5px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.view3d-hud button:hover {
+  background: #303b50;
+}
+
+.view3d-hud button.on {
+  background: #1d4ed8;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.view3d-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.view3d-badge {
+  background: #1e293b;
+  border: 1px solid #3b82f6;
+  color: #e0f2fe;
+  padding: 10px 18px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+}
+
+.view3d-empty {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 15;
+  max-width: 380px;
+  text-align: center;
+  background: rgba(24, 30, 42, 0.9);
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.view3d-empty-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+.view3d-empty-sub {
+  font-size: 12.5px;
+  color: #94a3b8;
+  line-height: 1.6;
+}
+
+.view3d-warnings {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  z-index: 25;
+  background: rgba(127, 29, 29, 0.9);
+  border: 1px solid #ef4444;
+  color: #fecaca;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.feature-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.feature-node {
+  background: #191f2a;
+  border: 1px solid #2e3748;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.feature-node.suppressed {
+  opacity: 0.5;
+  border-style: dashed;
+}
+
+.feature-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.feature-node-name {
+  font-weight: 600;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.feature-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.feat-inline-num {
+  width: 62px;
+  background: #11161f;
+  color: #f8fafc;
+  border: 1px solid #3a4559;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 11.5px;
+  user-select: text;
+}
+
+.face-context-bar {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: rgba(20, 26, 38, 0.94);
+  border: 1px solid #3b82f6;
+  border-radius: 9px;
+  color: #e0f2fe;
+  font-size: 12.5px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+}
+
+.sketch-face-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: rgba(20, 28, 44, 0.94);
+  border: 1px solid #3b82f6;
+  border-radius: 8px;
+  color: #e0f2fe;
+  font-size: 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+}
+
+.dim3d-badge {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 22;
+  background: rgba(22, 38, 30, 0.92);
+  color: #86efac;
+  border: 1px solid #4ade80;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-family: "JetBrains Mono", "Consolas", monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.dim3d-badge:hover {
+  background: #14532d;
+  color: #ffffff;
+  border-color: #00e5ff;
+}
+
+.feat3d-floating-dialog {
+  position: fixed;
+  top: 138px;
+  right: 18px;
+  z-index: 60;
+  width: 340px;
+  background: rgba(24, 30, 42, 0.96);
+  border: 1px solid #3b82f6;
+  border-radius: 10px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  backdrop-filter: blur(6px);
 }

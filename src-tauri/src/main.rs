@@ -221,9 +221,10 @@ async fn open_dxf_file(app: tauri::AppHandle) -> Result<Option<DxfFilePayload>, 
     let picked = app
         .dialog()
         .file()
-        .set_title("打开 CAD 图纸 (DXF / DWG)")
-        .add_filter("CAD 图纸 (DXF / DWG)", &["dxf", "dwg"])
+        .set_title("打开 CAD 图纸 / 3D 工程 (DXF / DWG / SolidCAD)")
+        .add_filter("CAD 图纸与 3D 工程", &["dxf", "dwg", "solidcad"])
         .add_filter("AutoCAD DXF 图纸", &["dxf"])
+        .add_filter("SolidCAD 3D 工程", &["solidcad"])
         .add_filter("AutoCAD DWG 图纸", &["dwg"])
         .add_filter("所有文件", &["*"])
         .blocking_pick_file();
@@ -293,6 +294,35 @@ async fn save_dxf_as(
 }
 
 #[tauri::command]
+async fn save_binary_file(
+    app: tauri::AppHandle,
+    default_name: String,
+    filter_name: String,
+    ext: String,
+    data: Vec<u8>,
+) -> Result<Option<SaveResult>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title(format!("导出 {}", filter_name))
+        .set_file_name(&default_name)
+        .add_filter(&filter_name, &[ext.as_str()])
+        .blocking_save_file();
+
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let target = match fp {
+        FilePath::Path(p) => p,
+        FilePath::Url(u) => u.to_file_path().map_err(|_| "无法解析保存路径".to_string())?,
+    };
+    fs::write(&target, &data).map_err(|e| e.to_string())?;
+    Ok(Some(SaveResult {
+        file_path: target.to_string_lossy().into_owned(),
+    }))
+}
+
+#[tauri::command]
 fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), String> {
     window.set_title(&title).map_err(|e| e.to_string())
 }
@@ -310,7 +340,7 @@ fn read_cad_file(file_path: String) -> Result<DxfFilePayload, String> {
 fn get_startup_dxf() -> Option<DxfFilePayload> {
     for arg in std::env::args().skip(1) {
         let lower = arg.to_lowercase();
-        if lower.ends_with(".dxf") || lower.ends_with(".dwg") {
+        if lower.ends_with(".dxf") || lower.ends_with(".dwg") || lower.ends_with(".solidcad") {
             let p = PathBuf::from(&arg);
             if p.exists() {
                 if let Ok(payload) = load_cad_path(&p) {
@@ -345,6 +375,7 @@ fn main() {
             open_dxf_file,
             save_dxf_file,
             save_dxf_as,
+            save_binary_file,
             set_window_title,
             read_cad_file,
             get_startup_dxf
