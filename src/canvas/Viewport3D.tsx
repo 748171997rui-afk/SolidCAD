@@ -1481,45 +1481,162 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
   }, [hoverTarget, dimFirstPick, selectedIds, sketchEntities, selectedFace]);
 
-  // Render SOLIDWORKS-style 3/4 Cosmetic Thread Rings (amber 270-deg nominal circle) on all threadedHole features!
+  // Render SOLIDWORKS-style Realistic 3D Cosmetic Threads:
+  //   1. Inner dark metallic thread-wall cylinder (contrasts sharply with plain drilled holes)
+  //   2. 3D double-contrast helical thread grooves (bright gold crest + dark shadow root) along the exact hole depth
+  //   3. Crisp 270-deg GB/ISO cosmetic thread ring at entry (and exit for through-all holes)
   useEffect(() => {
     const tg = cosmeticThreadGroupRef.current;
     if (!tg) return;
     while (tg.children.length > 0) {
       const ch = tg.children.pop()!;
-      if (ch instanceof THREE.Line) {
+      if (ch instanceof THREE.Line || ch instanceof THREE.Mesh) {
         ch.geometry.dispose();
-        (ch.material as THREE.Material).dispose();
+        if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+        else ch.material.dispose();
       }
     }
+
+    // Compute solid bounding box along each axis so through-all threads fit the exact wall thickness
+    let minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+    let hasBounds = false;
+    if (mesh && mesh.vertices.length >= 3) {
+      minX = Infinity; maxX = -Infinity;
+      minY = Infinity; maxY = -Infinity;
+      minZ = Infinity; maxZ = -Infinity;
+      for (let i = 0; i + 2 < mesh.vertices.length; i += 3) {
+        const vx = mesh.vertices[i], vy = mesh.vertices[i + 1], vz = mesh.vertices[i + 2];
+        if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+        if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
+        if (vz < minZ) minZ = vz; if (vz > maxZ) maxZ = vz;
+      }
+      hasBounds = Number.isFinite(minX);
+    }
+
+    const toPlaneWorld = (plane: SketchPlane, u: number, v: number, planeCoord: number): THREE.Vector3 => {
+      if (plane === 'XY') return new THREE.Vector3(u, v, planeCoord);
+      if (plane === 'XZ') return new THREE.Vector3(u, -planeCoord, v);
+      return new THREE.Vector3(planeCoord, u, v);
+    };
+
     for (const feat of features3d) {
       if (feat.suppressed || feat.kind !== 'threadedHole') continue;
       const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5];
-      const nomR = (feat.nominalDia || spec.nominalDia) * 0.5;
+      const nomR = (feat.nominalDia ?? spec.nominalDia) * 0.5;
+      const drillR = (feat.tapDrillDia ?? spec.tapDrillDia) * 0.5;
+      const pitch = Math.max(0.4, feat.threadPitch ?? spec.pitch);
       const pts = feat.holePoints || [];
-      const fFace: SelectedFace3D = {
-        plane: feat.plane,
-        planeOffset: feat.planeOffset,
-        outwardMatchesPositiveDir: !feat.reverseDir,
-        label: feat.name,
-      };
+
+      // Determine exact start/end along the plane normal coordinate (in replicad planeOffset space)
+      let startOff = feat.planeOffset;
+      let endOff: number;
+      if (feat.throughAll && hasBounds) {
+        if (feat.plane === 'XY') {
+          startOff = minZ;
+          endOff = maxZ;
+        } else if (feat.plane === 'XZ') {
+          // XZ planeOffset = -worldY
+          startOff = -maxY;
+          endOff = -minY;
+        } else {
+          startOff = minX;
+          endOff = maxX;
+        }
+      } else if (feat.symmetric) {
+        const half = Math.max(1, feat.depth || 15) * 0.5;
+        startOff = feat.planeOffset - half;
+        endOff = feat.planeOffset + half;
+      } else {
+        const dirSign = feat.reverseDir ? -1 : 1;
+        endOff = feat.planeOffset + dirSign * Math.max(1, feat.depth || 15);
+      }
+
+      const span = Math.abs(endOff - startOff);
+      if (span < 0.2) continue;
+      const stepSign = endOff >= startOff ? 1 : -1;
+      const visualPitch = Math.max(pitch, 0.75);
+      const turns = Math.min(40, Math.max(2, span / visualPitch));
+      const segsPerTurn = 24;
+      const totalSegs = Math.ceil(turns * segsPerTurn);
+      const wallR = Math.max(0.2, drillR - 0.04);
+
       for (const hp of pts) {
-        const ringPts: THREE.Vector3[] = [];
-        const segs = 36;
-        // 270-degree (3/4) standard GB/ISO cosmetic thread arc
-        for (let i = 0; i <= segs; i++) {
-          const a = Math.PI * 0.25 + (i / segs) * Math.PI * 1.5;
-          ringPts.push(localTo3D(hp.x + nomR * Math.cos(a), hp.y + nomR * Math.sin(a), fFace, 0.16));
+        // 1. Shaded dark bronze/steel inner thread cylinder so threaded holes pop visually
+        const cylGeo = new THREE.CylinderGeometry(wallR, wallR, Math.max(0.2, span - 0.08), 28, 1, true);
+        if (feat.plane === 'XY') cylGeo.rotateX(Math.PI / 2);
+        else if (feat.plane === 'YZ') cylGeo.rotateZ(Math.PI / 2);
+        const midCoord = (startOff + endOff) * 0.5;
+        const cylMesh = new THREE.Mesh(
+          cylGeo,
+          new THREE.MeshStandardMaterial({
+            color: 0x3b2f1e,
+            roughness: 0.65,
+            metalness: 0.35,
+            transparent: true,
+            opacity: 0.52,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
+        cylMesh.position.copy(toPlaneWorld(feat.plane, hp.x, hp.y, midCoord));
+        tg.add(cylMesh);
+
+        // 2. 3D Helical Thread Crest (bright gold) + Shadow Root (dark charcoal) along entire hole wall!
+        const crestPts: THREE.Vector3[] = [];
+        const rootPts: THREE.Vector3[] = [];
+        for (let i = 0; i <= totalSegs; i++) {
+          const frac = i / totalSegs;
+          const angle = frac * turns * Math.PI * 2;
+          const off = startOff + stepSign * (0.1 + frac * Math.max(0.1, span - 0.2));
+          const u = hp.x + (wallR - 0.02) * Math.cos(angle);
+          const v = hp.y + (wallR - 0.02) * Math.sin(angle);
+          crestPts.push(toPlaneWorld(feat.plane, u, v, off));
+          rootPts.push(toPlaneWorld(feat.plane, u, v, off + stepSign * (visualPitch * 0.38)));
         }
         tg.add(
           new THREE.Line(
-            new THREE.BufferGeometry().setFromPoints(ringPts),
+            new THREE.BufferGeometry().setFromPoints(crestPts),
             new THREE.LineBasicMaterial({ color: 0xfbbf24 })
           )
         );
+        tg.add(
+          new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(rootPts),
+            new THREE.LineBasicMaterial({ color: 0x1e293b })
+          )
+        );
+
+        // 3. Crisp double-ring GB/ISO 270-deg cosmetic thread arc at hole entrance (and exit if through-all)
+        const drawCosmeticCap = (coord: number, liftDir: number) => {
+          for (const dr of [0, 0.14]) {
+            const ringPts: THREE.Vector3[] = [];
+            const segs = 40;
+            for (let i = 0; i <= segs; i++) {
+              const a = Math.PI * 0.25 + (i / segs) * Math.PI * 1.5;
+              ringPts.push(
+                toPlaneWorld(
+                  feat.plane,
+                  hp.x + (nomR + dr) * Math.cos(a),
+                  hp.y + (nomR + dr) * Math.sin(a),
+                  coord + liftDir * 0.16
+                )
+              );
+            }
+            tg.add(
+              new THREE.Line(
+                new THREE.BufferGeometry().setFromPoints(ringPts),
+                new THREE.LineBasicMaterial({ color: dr === 0 ? 0xf59e0b : 0xfde68a })
+              )
+            );
+          }
+        };
+        drawCosmeticCap(startOff, -stepSign);
+        if (feat.throughAll || feat.symmetric) {
+          drawCosmeticCap(endOff, stepSign);
+        }
       }
     }
-  }, [features3d]);
+  }, [features3d, mesh]);
 
   // Render live 3D rubber-band sketch preview on the active face!
   useEffect(() => {
