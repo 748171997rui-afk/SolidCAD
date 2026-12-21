@@ -163,7 +163,8 @@ function buildExtrudedSketchSolid(
   planeOffset: number,
   depth: number,
   symmetric: boolean,
-  reverseDir: boolean
+  reverseDir: boolean,
+  cutOverhang = 0
 ): Shape3D | null {
   const contours = findClosedContours(entities);
   if (contours.length === 0) return null;
@@ -186,12 +187,14 @@ function buildExtrudedSketchSolid(
     depthLevel[i] = level;
   }
 
-  const extrudeDist = Math.max(0.1, Math.abs(depth));
+  const baseDist = Math.max(0.1, Math.abs(depth));
+  const overhang = symmetric ? 0 : Math.max(0, cutOverhang);
+  const extrudeDist = baseDist + overhang;
   const actualOffset = symmetric
-    ? planeOffset - extrudeDist * 0.5
+    ? planeOffset - baseDist * 0.5
     : reverseDir
-      ? planeOffset - extrudeDist
-      : planeOffset;
+      ? planeOffset - baseDist
+      : planeOffset - overhang;
 
   const makeOne = (c: ClosedContour): Shape3D | null => {
     const d = contourToDrawing(c);
@@ -287,7 +290,8 @@ export async function rebuild3DModel(features: Feature3D[]): Promise<Build3DResu
           feat.planeOffset,
           cutDepth,
           cutSym,
-          Boolean(feat.reverseDir)
+          Boolean(feat.reverseDir),
+          0.5
         );
         if (!s) {
           warnings.push(`「${feat.name}」未找到封闭切除轮廓`);
@@ -378,7 +382,8 @@ export async function rebuild3DModel(features: Feature3D[]): Promise<Build3DResu
           feat.planeOffset,
           cutDepth,
           cutSym,
-          Boolean(feat.reverseDir)
+          Boolean(feat.reverseDir),
+          0.5
         );
         if (!holeSolids) {
           warnings.push(`「${feat.name}」生成螺纹底孔实体失败`);

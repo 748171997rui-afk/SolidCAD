@@ -481,7 +481,15 @@ export const App: React.FC = () => {
         doc: workspaceMode === '3d' ? { ...t.doc, entities: [], constraints: [] } : t.doc,
       }));
       setSelectedIds(new Set());
-      if (opts.kind === 'fillet3d' || opts.kind === 'chamfer3d' || opts.kind === 'shell3d') setSelectedFaces3d([]);
+      if (
+        opts.kind === 'fillet3d' ||
+        opts.kind === 'chamfer3d' ||
+        opts.kind === 'shell3d' ||
+        opts.kind === 'extrudeCut' ||
+        opts.kind === 'threadedHole'
+      ) {
+        setSelectedFaces3d([]);
+      }
       setActiveTool('select');
       setWorkspaceMode('3d');
       showToast(
