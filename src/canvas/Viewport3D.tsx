@@ -1174,6 +1174,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           for (const feat of features3dRef.current) {
             if (feat.suppressed || feat.kind !== 'threadedHole') continue;
             const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5];
+            const specName = feat.threadSpec || spec.name;
+            const pitch = feat.threadPitch ?? spec.pitch;
+            const nomDia = feat.nominalDia ?? spec.nominalDia;
             const pts = feat.holePoints || [];
             const fFace: SelectedFace3D = {
               plane: feat.plane,
@@ -1181,9 +1184,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               outwardMatchesPositiveDir: !feat.reverseDir,
               label: feat.name,
             };
-            const labelText = `${spec.name}×${spec.pitch}${feat.throughAll ? ' 贯穿' : ` 深${feat.depth}`}`;
+            const labelText = `${specName}×${pitch}${feat.throughAll ? ' 贯穿' : ` 深${feat.depth}`}`;
             pts.forEach((hp, idx) => {
-              const p3 = localTo3D(hp.x + spec.nominalDia * 0.65, hp.y + spec.nominalDia * 0.65, fFace, 0.25);
+              const p3 = localTo3D(hp.x + nomDia * 0.65, hp.y + nomDia * 0.65, fFace, 0.25);
               p3.project(camera);
               if (p3.z > 1) return;
               tBadges.push({

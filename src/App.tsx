@@ -77,13 +77,18 @@ declare global {
   }
 }
 
+interface HistorySnapshot {
+  doc: CadDocument;
+  features3d: Feature3D[];
+}
+
 interface DocTab {
   id: string;
   label: string;
   doc: CadDocument;
   features3d: Feature3D[];
-  history: CadDocument[];
-  future: CadDocument[];
+  history: HistorySnapshot[];
+  future: HistorySnapshot[];
   dirty: boolean;
   view: ViewTransform;
 }
@@ -183,6 +188,9 @@ export const App: React.FC = () => {
     direction: 'forward' | 'reverse' | 'symmetric';
     throughAll: boolean;
     threadSpec?: string;
+    threadNominalDia?: string;
+    threadPitch?: string;
+    threadTapDrill?: string;
   } | null>(null);
   const solid3dRef = useRef<Shape3D | null>(null);
   const [toolParams, setToolParams] = useState<ToolParams>({
@@ -373,6 +381,9 @@ export const App: React.FC = () => {
       reverseDir: boolean;
       radius: number;
       threadSpec?: string;
+      threadNominalDia?: number;
+      threadPitch?: number;
+      threadTapDrill?: number;
     }) => {
       const names: Record<Feature3DKind, string> = {
         extrudeBoss: '拉伸凸台',
@@ -399,7 +410,19 @@ export const App: React.FC = () => {
 
       const idx = currentTab.features3d.filter((f) => f.kind === opts.kind).length + 1;
       const tSpec = opts.kind === 'threadedHole'
-        ? METRIC_THREAD_SPECS.find((s) => s.name === opts.threadSpec) || METRIC_THREAD_SPECS[5]
+        ? METRIC_THREAD_SPECS.find((s) => s.name === opts.threadSpec)
+        : undefined;
+      const resolvedNominal = opts.threadNominalDia && opts.threadNominalDia > 0
+        ? opts.threadNominalDia
+        : tSpec?.nominalDia ?? 6;
+      const resolvedPitch = opts.threadPitch && opts.threadPitch > 0
+        ? opts.threadPitch
+        : tSpec?.pitch ?? 1.0;
+      const resolvedTapDrill = opts.threadTapDrill && opts.threadTapDrill > 0
+        ? opts.threadTapDrill
+        : tSpec?.tapDrillDia ?? Math.max(0.5, resolvedNominal - resolvedPitch);
+      const resolvedSpecName = opts.kind === 'threadedHole'
+        ? (opts.threadSpec && opts.threadSpec !== 'CUSTOM' ? opts.threadSpec : `M${Number(resolvedNominal.toFixed(2))}`)
         : undefined;
       const holePts: Vec2[] | undefined =
         opts.kind === 'threadedHole'
@@ -418,7 +441,7 @@ export const App: React.FC = () => {
 
       const newFeat: Feature3D = {
         id: genId('f3d'),
-        name: tSpec ? `${tSpec.name}螺纹孔${idx}` : `${names[opts.kind]}${idx}`,
+        name: resolvedSpecName ? `${resolvedSpecName}螺纹孔${idx}` : `${names[opts.kind]}${idx}`,
         kind: opts.kind,
         plane: opts.plane,
         planeOffset: opts.planeOffset,
@@ -429,10 +452,10 @@ export const App: React.FC = () => {
         reverseDir: opts.reverseDir,
         radius: opts.radius,
         targetFaces,
-        threadSpec: tSpec?.name,
-        tapDrillDia: tSpec?.tapDrillDia,
-        nominalDia: tSpec?.nominalDia,
-        threadPitch: tSpec?.pitch,
+        threadSpec: resolvedSpecName,
+        tapDrillDia: opts.kind === 'threadedHole' ? resolvedTapDrill : undefined,
+        nominalDia: opts.kind === 'threadedHole' ? resolvedNominal : undefined,
+        threadPitch: opts.kind === 'threadedHole' ? resolvedPitch : undefined,
         holePoints: holePts,
         suppressed: false,
       };
@@ -450,6 +473,8 @@ export const App: React.FC = () => {
       });
       updateActiveTab((t) => ({
         ...t,
+        history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+        future: [],
         dirty: true,
         features3d: [...t.features3d, newFeat],
         // Clear consumed sketch entities when in 3D mode so the face is clean for the next sketch
@@ -596,6 +621,7 @@ export const App: React.FC = () => {
     let sourceEntities = doc.entities;
     if (pendingFeat3d.kind === 'threadedHole') {
       const spec = METRIC_THREAD_SPECS.find((s) => s.name === pendingFeat3d.threadSpec) || METRIC_THREAD_SPECS[5];
+      const tapDia = Math.max(0.5, parseFloat(pendingFeat3d.threadTapDrill || '') || spec.tapDrillDia);
       const baseList =
         selectedIds.size > 0 ? doc.entities.filter((e) => selectedIds.has(e.id)) : doc.entities;
       const pts = baseList
@@ -608,7 +634,7 @@ export const App: React.FC = () => {
         layer: '0',
         cx: p.x,
         cy: p.y,
-        r: spec.tapDrillDia * 0.5,
+        r: tapDia * 0.5,
       }));
     } else if (selectedIds.size > 0) {
       const picked = doc.entities.filter((e) => selectedIds.has(e.id));
@@ -654,7 +680,7 @@ export const App: React.FC = () => {
         );
         return {
           ...t,
-          history: [...t.history.slice(-49), t.doc],
+          history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
           future: [],
           dirty: true,
           doc: { ...t.doc, entities: solved.entities, constraints: pruned.constraints },
@@ -704,7 +730,7 @@ export const App: React.FC = () => {
       logAction('SKETCH', '完成拖拽图元/标注位置');
       updateActiveTab((t) => ({
         ...t,
-        history: [...t.history.slice(-49), snapDoc],
+        history: [...t.history.slice(-49), { doc: snapDoc, features3d: t.features3d }],
         future: [],
         dirty: true,
       }));
@@ -718,14 +744,15 @@ export const App: React.FC = () => {
       const prev = t.history[t.history.length - 1];
       return {
         ...t,
-        doc: prev,
+        doc: prev.doc,
+        features3d: prev.features3d,
         history: t.history.slice(0, -1),
-        future: [t.doc, ...t.future.slice(0, 49)],
+        future: [{ doc: t.doc, features3d: t.features3d }, ...t.future.slice(0, 49)],
       };
     });
     setSelectedIds(new Set());
     setSelectedPoints([]);
-    showToast('已撤销');
+    showToast('已撤销上一步');
   }, [currentTab.history.length, updateActiveTab, showToast]);
 
   const handleRedo = useCallback(() => {
@@ -735,14 +762,15 @@ export const App: React.FC = () => {
       const next = t.future[0];
       return {
         ...t,
-        doc: next,
-        history: [...t.history.slice(-49), t.doc],
+        doc: next.doc,
+        features3d: next.features3d,
+        history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
         future: t.future.slice(1),
       };
     });
     setSelectedIds(new Set());
     setSelectedPoints([]);
-    showToast('已重做');
+    showToast('已重做下一步');
   }, [currentTab.future.length, updateActiveTab, showToast]);
 
   const handleFitView = useCallback(
@@ -1372,8 +1400,11 @@ export const App: React.FC = () => {
             depth: kind === 'threadedHole' ? '15' : '20',
             radius: '2',
             direction: kind === 'extrudeCut' || kind === 'threadedHole' ? 'reverse' : 'forward',
-            throughAll: kind === 'threadedHole',
+            throughAll: false,
             threadSpec: 'M6',
+            threadNominalDia: '6',
+            threadPitch: '1.0',
+            threadTapDrill: '5.0',
           });
         }}
         onGenerate3Views={handleGenerate3Views}
@@ -1382,7 +1413,8 @@ export const App: React.FC = () => {
         onClearSketch={() => {
           updateActiveTab((t) => ({
             ...t,
-            history: [...t.history.slice(-49), t.doc],
+            history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+            future: [],
             doc: { ...t.doc, entities: [], constraints: [] },
           }));
           setSelectedIds(new Set());
@@ -1461,6 +1493,8 @@ export const App: React.FC = () => {
             onUpdateFeature={(id, patch) => {
               updateActiveTab((t) => ({
                 ...t,
+                history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+                future: [],
                 dirty: true,
                 features3d: t.features3d.map((f) => (f.id === id ? { ...f, ...patch } : f)),
               }));
@@ -1468,6 +1502,8 @@ export const App: React.FC = () => {
             onDeleteFeature={(id) => {
               updateActiveTab((t) => ({
                 ...t,
+                history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+                future: [],
                 dirty: true,
                 features3d: t.features3d.filter((f) => f.id !== id),
               }));
@@ -1485,7 +1521,8 @@ export const App: React.FC = () => {
             onStartNewSketch={() => {
               updateActiveTab((t) => ({
                 ...t,
-                history: [...t.history.slice(-49), t.doc],
+                history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+                future: [],
                 doc: { ...t.doc, entities: [], constraints: [] },
               }));
               setSelectedIds(new Set());
@@ -1910,30 +1947,137 @@ export const App: React.FC = () => {
             )}
 
             {pendingFeat3d.kind === 'threadedHole' && (() => {
-              const curSpec =
-                METRIC_THREAD_SPECS.find((s) => s.name === pendingFeat3d.threadSpec) || METRIC_THREAD_SPECS[5];
               const holeCount = (selectedIds.size > 0
                 ? doc.entities.filter((e) => selectedIds.has(e.id))
                 : doc.entities
               ).filter((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc').length;
+              const nomVal = parseFloat(pendingFeat3d.threadNominalDia || '6') || 6;
+              const pitchVal = parseFloat(pendingFeat3d.threadPitch || '1') || 1;
+              const tapVal = parseFloat(pendingFeat3d.threadTapDrill || '5') || Math.max(0.5, nomVal - pitchVal);
               return (
                 <>
                   <label className="pm-row">
-                    <span>螺纹规格</span>
+                    <span>国标快选</span>
                     <select
-                      value={curSpec.name}
-                      onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, threadSpec: e.target.value })}
+                      value={pendingFeat3d.threadSpec || 'CUSTOM'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const found = METRIC_THREAD_SPECS.find((s) => s.name === val);
+                        if (found) {
+                          setPendingFeat3d({
+                            ...pendingFeat3d,
+                            threadSpec: found.name,
+                            threadNominalDia: String(found.nominalDia),
+                            threadPitch: String(found.pitch),
+                            threadTapDrill: String(found.tapDrillDia),
+                          });
+                        } else {
+                          setPendingFeat3d({ ...pendingFeat3d, threadSpec: 'CUSTOM' });
+                        }
+                      }}
                     >
                       {METRIC_THREAD_SPECS.map((s) => (
                         <option key={s.name} value={s.name}>
                           {s.name} × {s.pitch} (底孔 Ø{s.tapDrillDia})
                         </option>
                       ))}
+                      <option value="CUSTOM">自定义螺纹规格...</option>
                     </select>
                   </label>
-                  <div className="pm-hint" style={{ color: '#fbbf24' }}>
-                    公称直径 Ø{curSpec.nominalDia} mm · 螺距 {curSpec.pitch} mm · 攻丝底孔 Ø{curSpec.tapDrillDia} mm
+
+                  <div className="pm-row">
+                    <span>公称大小 M</span>
+                    <input
+                      type="number"
+                      min={1}
+                      step={0.5}
+                      value={pendingFeat3d.threadNominalDia ?? '6'}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const d = parseFloat(raw);
+                        if (Number.isFinite(d) && d > 0) {
+                          const matched = METRIC_THREAD_SPECS.find((s) => Math.abs(s.nominalDia - d) < 0.01);
+                          const nextPitch = matched ? matched.pitch : Number(Math.max(0.4, Math.min(3.5, Math.round(d * 0.15 * 4) / 4)).toFixed(2));
+                          const nextTap = matched ? matched.tapDrillDia : Number(Math.max(0.5, d - nextPitch).toFixed(2));
+                          setPendingFeat3d({
+                            ...pendingFeat3d,
+                            threadSpec: matched ? matched.name : 'CUSTOM',
+                            threadNominalDia: raw,
+                            threadPitch: String(nextPitch),
+                            threadTapDrill: String(nextTap),
+                          });
+                        } else {
+                          setPendingFeat3d({ ...pendingFeat3d, threadSpec: 'CUSTOM', threadNominalDia: raw });
+                        }
+                      }}
+                    />
                   </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <label className="pm-row">
+                      <span>螺距 P</span>
+                      <input
+                        type="number"
+                        min={0.2}
+                        step={0.1}
+                        style={{ width: 64 }}
+                        value={pendingFeat3d.threadPitch ?? '1.0'}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const p = parseFloat(raw);
+                          const d = parseFloat(pendingFeat3d.threadNominalDia || '6') || 6;
+                          const nextTap = Number.isFinite(p) && p > 0 ? Number(Math.max(0.5, d - p).toFixed(2)) : tapVal;
+                          setPendingFeat3d({
+                            ...pendingFeat3d,
+                            threadSpec: 'CUSTOM',
+                            threadPitch: raw,
+                            threadTapDrill: String(nextTap),
+                          });
+                        }}
+                      />
+                    </label>
+                    <label className="pm-row">
+                      <span>底孔 Ø</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        step={0.1}
+                        style={{ width: 64 }}
+                        value={pendingFeat3d.threadTapDrill ?? '5.0'}
+                        onChange={(e) =>
+                          setPendingFeat3d({ ...pendingFeat3d, threadSpec: 'CUSTOM', threadTapDrill: e.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="pm-row">
+                    <span>钻孔方向</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        className={`qbtn ${pendingFeat3d.direction === 'reverse' ? 'qbtn-primary' : ''}`}
+                        onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'reverse' })}
+                        title="朝当前实体内部钻孔（常用）"
+                      >
+                        向内 ↓
+                      </button>
+                      <button
+                        className={`qbtn ${pendingFeat3d.direction === 'forward' ? 'qbtn-primary' : ''}`}
+                        onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'forward' })}
+                        title="反向钻孔"
+                      >
+                        反向 ↑
+                      </button>
+                      <button
+                        className={`qbtn ${pendingFeat3d.direction === 'symmetric' ? 'qbtn-primary' : ''}`}
+                        onClick={() => setPendingFeat3d({ ...pendingFeat3d, direction: 'symmetric' })}
+                        title="双向对称钻孔"
+                      >
+                        双向 ↕
+                      </button>
+                    </div>
+                  </div>
+
                   <label className="pm-check">
                     <input
                       type="checkbox"
@@ -1942,21 +2086,27 @@ export const App: React.FC = () => {
                     />
                     <span>完全贯穿螺纹孔</span>
                   </label>
+
                   {!pendingFeat3d.throughAll && (
                     <label className="pm-row">
-                      <span>螺纹深度 (mm)</span>
+                      <span>孔深 (mm)</span>
                       <input
                         type="number"
-                        min={1}
+                        min={0.5}
                         step={2}
                         value={pendingFeat3d.depth}
                         onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, depth: e.target.value })}
                       />
                     </label>
                   )}
+
+                  <div className="pm-hint" style={{ color: '#fbbf24' }}>
+                    M{Number(nomVal.toFixed(2))}×{Number(pitchVal.toFixed(2))} · 底孔 Ø{Number(tapVal.toFixed(2))} mm ·{' '}
+                    {pendingFeat3d.throughAll ? '完全贯穿' : `孔深 ${pendingFeat3d.depth} mm`}
+                  </div>
                   <div className="pm-hint">
                     {holeCount > 0 ? (
-                      <>已识别 <b style={{ color: '#4ade80' }}>{holeCount} 个</b> 孔位（支持继续点击 3D 面加点，或用智能尺寸约束孔位）</>
+                      <>已识别 <b style={{ color: '#4ade80' }}>{holeCount} 个</b> 孔位（可继续点击 3D 面加点，或用智能尺寸约束孔位）</>
                     ) : (
                       <span style={{ color: '#f87171' }}>请直接在 3D 实体面上点击放置孔位点（已自动开启打点工具）</span>
                     )}
@@ -2027,6 +2177,9 @@ export const App: React.FC = () => {
                     reverseDir: isRev,
                     radius: r,
                     threadSpec: pendingFeat3d.threadSpec,
+                    threadNominalDia: parseFloat(pendingFeat3d.threadNominalDia || '') || undefined,
+                    threadPitch: parseFloat(pendingFeat3d.threadPitch || '') || undefined,
+                    threadTapDrill: parseFloat(pendingFeat3d.threadTapDrill || '') || undefined,
                   });
                   setPendingFeat3d(null);
                 }}
