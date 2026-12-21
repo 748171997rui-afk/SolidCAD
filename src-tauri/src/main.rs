@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
 #[derive(Serialize)]
@@ -22,7 +23,13 @@ struct SaveResult {
 
 fn read_text_lossy(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    // 1. Strict UTF-8 first (fast path for modern DXFs)
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        return Ok(utf8.to_string());
+    }
+    // 2. Fallback to GB18030 (covers GBK / GB2312 legacy Chinese AutoCAD/ZWCAD/GstarCAD DXFs cleanly!)
+    let (decoded, _, _) = encoding_rs::GB18030.decode(&bytes);
+    Ok(decoded.into_owned())
 }
 
 fn find_oda_converter() -> Option<PathBuf> {
@@ -291,6 +298,15 @@ fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn read_cad_file(file_path: String) -> Result<DxfFilePayload, String> {
+    let p = PathBuf::from(&file_path);
+    if !p.exists() {
+        return Err(format!("文件不存在: {}", file_path));
+    }
+    load_cad_path(&p)
+}
+
+#[tauri::command]
 fn get_startup_dxf() -> Option<DxfFilePayload> {
     for arg in std::env::args().skip(1) {
         let lower = arg.to_lowercase();
@@ -309,11 +325,28 @@ fn get_startup_dxf() -> Option<DxfFilePayload> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let strs: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                if let Ok(json) = serde_json::to_string(&strs) {
+                    if let Some(wv) = window.get_webview_window("main") {
+                        let _ = wv.eval(&format!(
+                            "window.__solidcadDropPaths && window.__solidcadDropPaths({})",
+                            json
+                        ));
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             open_dxf_file,
             save_dxf_file,
             save_dxf_as,
             set_window_title,
+            read_cad_file,
             get_startup_dxf
         ])
         .run(tauri::generate_context!())

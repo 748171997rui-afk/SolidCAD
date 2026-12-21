@@ -173,23 +173,35 @@ describe('SolidCAD Native DXF Read/Write', () => {
     expect(reparsed.constraints.length).toBe(rect.constraints.length);
   });
 
-  it('parses external DXF LWPOLYLINE and preserves unknown raw entities losslessly', () => {
+  it('parses external DXF LWPOLYLINE, SPLINE, ELLIPSE, BLOCK+INSERT and preserves HATCH losslessly', () => {
     const externalDxf = [
+      '0', 'SECTION', '2', 'BLOCKS',
+      '0', 'BLOCK', '2', 'BOLT',
+      '0', 'CIRCLE', '8', '0', '10', '0', '20', '0', '40', '5',
+      '0', 'ENDBLK',
+      '0', 'ENDSEC',
       '0', 'SECTION', '2', 'ENTITIES',
       '0', 'LWPOLYLINE', '8', 'OUTLINE', '70', '1',
       '10', '0', '20', '0',
       '10', '50', '20', '0',
       '10', '50', '20', '30',
       '10', '0', '20', '30',
-      '0', 'SPLINE', '8', 'OUTLINE', '10', '1', '20', '2',
+      '0', 'SPLINE', '8', 'OUTLINE', '10', '0', '20', '0', '10', '20', '20', '25', '10', '40', '20', '5',
+      '0', 'ELLIPSE', '8', 'OUTLINE', '10', '25', '20', '15', '11', '10', '21', '0', '40', '0.5', '41', '0', '42', '6.283185',
+      '0', 'INSERT', '8', 'OUTLINE', '2', 'BOLT', '10', '100', '20', '50', '41', '2', '42', '2', '50', '0',
+      '0', 'HATCH', '8', 'OUTLINE', '2', 'ANSI31',
       '0', 'ENDSEC', '0', 'EOF',
     ].join('\r\n');
 
     const doc = parseDxf(externalDxf);
-    expect(doc.entities.length).toBe(4); // 4 editable lines from closed LWPOLYLINE
-    expect(doc.rawDxfEntities.length).toBe(1); // SPLINE preserved
+    // 4 lines from LWPOLYLINE + 1 SPLINE + 1 ELLIPSE(spline) + 1 expanded INSERT circle = 7
+    expect(doc.entities.length).toBe(7);
+    const insertedCircle = doc.entities.find((e) => e.type === 'circle');
+    expect(insertedCircle && insertedCircle.type === 'circle' ? insertedCircle.cx : 0).toBeCloseTo(100, 2);
+    expect(insertedCircle && insertedCircle.type === 'circle' ? insertedCircle.r : 0).toBeCloseTo(10, 2);
+    expect(doc.rawDxfEntities.length).toBe(1); // HATCH preserved
     const reexported = exportDxf(doc);
-    expect(reexported).toContain('SPLINE');
+    expect(reexported).toContain('HATCH');
   });
 
   it('supports PointEntity coincident constraint and DXF POINT round-trip', () => {

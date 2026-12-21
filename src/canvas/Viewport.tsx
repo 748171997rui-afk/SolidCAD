@@ -93,6 +93,7 @@ interface ViewportProps {
   onFinishPrintWindow: (bounds: PrintBounds) => void;
   onMeasureResult: (info: MeasureInfo | null) => void;
   onGestureSelectTool: (tool: ToolId) => void;
+  onFitView: () => void;
   onCancelTool: () => void;
 }
 
@@ -133,6 +134,7 @@ export const Viewport: React.FC<ViewportProps> = ({
   onFinishPrintWindow,
   onMeasureResult,
   onGestureSelectTool,
+  onFitView,
   onCancelTool,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -164,6 +166,7 @@ export const Viewport: React.FC<ViewportProps> = ({
   const dragRef = useRef<{ pointRef: PointRef; startWorld: Vec2 } | null>(null);
   const labelDragRef = useRef<{ entityId: string; moved: boolean; startScreen: Vec2 } | null>(null);
   const lastClickTimeRef = useRef(0);
+  const lastMidClickTimeRef = useRef(0);
   const hasLeftAnchorRef = useRef(false);
   const returnedToAnchorRef = useRef(false);
 
@@ -627,9 +630,18 @@ export const Viewport: React.FC<ViewportProps> = ({
     const wp = screenToWorld(sp, view);
     const tolWorld = 12 / view.zoom;
 
-    // Middle mouse button or Alt+Left: Pan
+    // Middle mouse button or Alt+Left: Pan (Double-click Middle Button = Zoom Fit, just like AutoCAD/SW!)
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
       e.preventDefault();
+      if (e.button === 1) {
+        const nowMid = Date.now();
+        if (nowMid - lastMidClickTimeRef.current < 340) {
+          lastMidClickTimeRef.current = 0;
+          onFitView();
+          return;
+        }
+        lastMidClickTimeRef.current = nowMid;
+      }
       isPanningRef.current = true;
       panStartRef.current = { sx: sp.x, sy: sp.y, ox: view.offsetX, oy: view.offsetY };
       return;

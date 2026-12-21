@@ -39,6 +39,7 @@ declare global {
     __TAURI_INTERNALS__?: {
       invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
     };
+    __solidcadDropPaths?: (paths: string[]) => void;
     cadApi?: {
       isElectron: boolean;
       openDxf: () => Promise<{ filePath: string; content: string } | null>;
@@ -167,6 +168,17 @@ export const App: React.FC = () => {
   const [dimEdit, setDimEdit] = useState<{ dim: DimensionEntity; screenPos: Vec2; inputVal: string } | null>(null);
   const [textEdit, setTextEdit] = useState<{ txt: TextEntity; screenPos: Vec2; text: string; height: string; rotation: string } | null>(null);
   const [showPrintModal, setShowPrintModal] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [recoveryDraft, setRecoveryDraft] = useState<Array<{ label: string; doc: CadDocument }> | null>(() => {
+    try {
+      const raw = localStorage.getItem('solidcad_autosave_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Array<{ label: string; doc: CadDocument }>;
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
   const [printBounds, setPrintBounds] = useState<PrintBounds | null>(null);
   const [printSettings, setPrintSettings] = useState<PrintSettings>({
     scope: 'extents',
@@ -335,6 +347,11 @@ export const App: React.FC = () => {
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (target?.dirty) {
+        const ok = window.confirm(`图纸「${target.label}」尚未保存，确定放弃更改并关闭吗？`);
+        if (!ok) return;
+      }
       setTabs((prev) => {
         if (prev.length <= 1) {
           const fresh = makeNewTab();
@@ -352,8 +369,40 @@ export const App: React.FC = () => {
       setSelectedIds(new Set());
       setSelectedPoints([]);
     },
-    [activeTabId]
+    [tabs, activeTabId]
   );
+
+  // Warn before closing window if any tab has unsaved changes
+  useEffect(() => {
+    const hasDirty = tabs.some((t) => t.dirty);
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasDirty) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [tabs]);
+
+  // Debounced autosave draft to localStorage whenever any tab has unsaved entities
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const unsaved = tabs
+        .filter((t) => t.dirty && t.doc.entities.length > 0)
+        .map((t) => ({ label: t.label, doc: t.doc }));
+      try {
+        if (unsaved.length > 0) {
+          localStorage.setItem('solidcad_autosave_v1', JSON.stringify(unsaved));
+        } else {
+          localStorage.removeItem('solidcad_autosave_v1');
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 2200);
+    return () => window.clearTimeout(timer);
+  }, [tabs]);
 
   const loadDxfText = useCallback(
     (content: string, filePath?: string) => {
@@ -630,6 +679,17 @@ export const App: React.FC = () => {
     [doc.entities, doc.constraints, commitDoc]
   );
 
+  const handleBatchUpdateSelected = useCallback(
+    (patch: Partial<CadEntity>) => {
+      if (selectedIds.size === 0) return;
+      const nextEntities = doc.entities.map((e) =>
+        selectedIds.has(e.id) ? ({ ...e, ...patch } as CadEntity) : e
+      );
+      commitDoc(nextEntities, doc.constraints, '已更新选中图元样式');
+    },
+    [selectedIds, doc.entities, doc.constraints, commitDoc]
+  );
+
   const handleCommitDimEdit = useCallback(() => {
     if (!dimEdit) return;
     const val = parseFloat(dimEdit.inputVal);
@@ -660,7 +720,7 @@ export const App: React.FC = () => {
     setTextEdit(null);
   }, [textEdit, handleUpdateEntity, showToast]);
 
-  // Check startup DXF/DWG argument in Tauri
+  // Check startup DXF/DWG argument & register native Tauri drag-drop handler
   useEffect(() => {
     if (!isTauri()) return;
     tauriInvoke<{ filePath: string; content: string } | null>('get_startup_dxf')
@@ -668,7 +728,23 @@ export const App: React.FC = () => {
         if (res) loadDxfText(res.content, res.filePath);
       })
       .catch(() => {});
-  }, [loadDxfText]);
+
+    window.__solidcadDropPaths = async (paths: string[]) => {
+      for (const p of paths) {
+        const lower = p.toLowerCase();
+        if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg')) continue;
+        try {
+          const res = await tauriInvoke<{ filePath: string; content: string }>('read_cad_file', { filePath: p });
+          if (res) loadDxfText(res.content, res.filePath);
+        } catch (err) {
+          showToast(`拖入打开失败：${String(err)}`);
+        }
+      }
+    };
+    return () => {
+      delete window.__solidcadDropPaths;
+    };
+  }, [loadDxfText, showToast]);
 
   // Electron menu actions
   useEffect(() => {
@@ -751,7 +827,33 @@ export const App: React.FC = () => {
   ]);
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        const files = Array.from(e.dataTransfer.files || []);
+        for (const f of files) {
+          if (f.name.toLowerCase().endsWith('.dxf')) {
+            const reader = new FileReader();
+            reader.onload = () => loadDxfText(String(reader.result || ''), f.name);
+            reader.readAsText(f);
+          }
+        }
+      }}
+    >
+      {isDragOver && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-box">松开鼠标即可打开 DXF / DWG 图纸</div>
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -839,6 +941,7 @@ export const App: React.FC = () => {
           onAddConstraint={handleAddConstraint}
           onDeleteConstraint={handleDeleteConstraint}
           onUpdateEntity={handleUpdateEntity}
+          onBatchUpdateSelected={handleBatchUpdateSelected}
           onDeleteSelected={handleDeleteSelected}
           onApplyLinearPattern={(cx, sx, cy, sy) => {
             const res = linearPatternEntities(doc.entities, doc.constraints, Array.from(selectedIds), cx, sx, cy, sy);
@@ -952,8 +1055,47 @@ export const App: React.FC = () => {
               };
               showToast(`鼠标笔势 → ${names[tool] || tool}`);
             }}
+            onFitView={() => handleFitView()}
             onCancelTool={() => setActiveTool('select')}
           />
+
+          {/* Unsaved Draft Recovery Banner */}
+          {recoveryDraft && (
+            <div className="recovery-banner">
+              <span>检测到上次未保存草稿（{recoveryDraft.length} 张图纸），是否恢复？</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  className="qbtn qbtn-primary"
+                  onClick={() => {
+                    const restoredTabs: DocTab[] = recoveryDraft.map((item) => ({
+                      id: genId('tab'),
+                      label: item.label,
+                      doc: item.doc,
+                      history: [],
+                      future: [],
+                      dirty: true,
+                      view: computeFitTransform(item.doc.entities),
+                    }));
+                    setTabs(restoredTabs);
+                    setActiveTabId(restoredTabs[0].id);
+                    setRecoveryDraft(null);
+                    showToast('已恢复上次未保存草稿');
+                  }}
+                >
+                  恢复草稿
+                </button>
+                <button
+                  className="qbtn"
+                  onClick={() => {
+                    localStorage.removeItem('solidcad_autosave_v1');
+                    setRecoveryDraft(null);
+                  }}
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Floating Measure Result Card */}
           {measureInfo && (

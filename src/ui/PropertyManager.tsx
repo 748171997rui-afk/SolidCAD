@@ -23,6 +23,7 @@ interface PropertyManagerProps {
   onAddConstraint: (type: ConstraintType) => void;
   onDeleteConstraint: (id: string) => void;
   onUpdateEntity: (id: string, patch: Partial<CadEntity>) => void;
+  onBatchUpdateSelected: (patch: Partial<CadEntity>) => void;
   onDeleteSelected: () => void;
   onApplyLinearPattern: (cx: number, sx: number, cy: number, sy: number) => void;
   onApplyCircularPattern: (cx: number, cy: number, count: number, angleDeg: number) => void;
@@ -66,6 +67,7 @@ export const PropertyManager: React.FC<PropertyManagerProps> = ({
   onAddConstraint,
   onDeleteConstraint,
   onUpdateEntity,
+  onBatchUpdateSelected,
   onDeleteSelected,
   onApplyLinearPattern,
   onApplyCircularPattern,
@@ -423,6 +425,82 @@ export const PropertyManager: React.FC<PropertyManagerProps> = ({
                 按住 <b>Shift</b> 依次点击两个端点/圆心/点，再点<b>重合</b>即可两点合一。
               </div>
             </div>
+
+            {/* Batch Color & LineType for Selected Entities */}
+            {selectedEntities.length > 0 && (
+              <div className="pm-card">
+                <div className="pm-title-row">
+                  <span>颜色与线型 (已选 {selectedEntities.length} 项)</span>
+                  <button
+                    className="icon-btn"
+                    style={{ fontSize: 11 }}
+                    onClick={() => onBatchUpdateSelected({ color: undefined, lineType: undefined })}
+                    title="恢复随图层默认颜色和线型"
+                  >
+                    随图层
+                  </button>
+                </div>
+                <div className="color-swatches">
+                  {[
+                    { hex: '#ff4d4f', name: '红' },
+                    { hex: '#fa8c16', name: '橙' },
+                    { hex: '#fadb14', name: '黄' },
+                    { hex: '#52c41a', name: '绿' },
+                    { hex: '#13c2c2', name: '青' },
+                    { hex: '#4096ff', name: '蓝' },
+                    { hex: '#eb2f96', name: '洋红' },
+                    { hex: '#e6edf3', name: '白' },
+                    { hex: '#8c8c8c', name: '灰' },
+                  ].map((sw) => (
+                    <button
+                      key={sw.hex}
+                      className={`swatch-btn ${single?.color?.toLowerCase() === sw.hex ? 'active' : ''}`}
+                      style={{ background: sw.hex }}
+                      title={sw.name}
+                      onClick={() => onBatchUpdateSelected({ color: sw.hex })}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    className="swatch-picker"
+                    title="自定义任意颜色"
+                    value={single?.color || '#4096ff'}
+                    onChange={(e) => onBatchUpdateSelected({ color: e.target.value })}
+                  />
+                </div>
+                <label className="pm-row">
+                  <span>线型</span>
+                  <select
+                    value={single?.lineType || ''}
+                    onChange={(e) =>
+                      onBatchUpdateSelected({
+                        lineType: (e.target.value || undefined) as LineType | undefined,
+                      })
+                    }
+                  >
+                    <option value="">随图层 (ByLayer)</option>
+                    <option value="CONTINUOUS">实线 (CONTINUOUS)</option>
+                    <option value="DASHED">虚线 (DASHED)</option>
+                    <option value="CENTER">中心线 (CENTER)</option>
+                    <option value="DASHDOT">点划线 (DASHDOT)</option>
+                  </select>
+                </label>
+                <label className="pm-row">
+                  <span>所属图层</span>
+                  <select
+                    value={single?.layer || ''}
+                    onChange={(e) => {
+                      if (e.target.value) onBatchUpdateSelected({ layer: e.target.value });
+                    }}
+                  >
+                    {!single && <option value="">(多项 — 选择批量归层)</option>}
+                    {doc.layers.map((l) => (
+                      <option key={l.name} value={l.name}>{l.name}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
 
             {/* Selected Entity Properties */}
             {single && (

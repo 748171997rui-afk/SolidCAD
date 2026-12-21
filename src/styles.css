@@ -868,3 +868,78 @@ html, body, #root {
   font-size: 12px;
   color: #f0f6fc;
 }
+
+/* Entity Color Swatches */
+.color-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.swatch-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  cursor: pointer;
+  transition: transform 0.1s;
+}
+
+.swatch-btn:hover {
+  transform: scale(1.12);
+}
+
+.swatch-btn.active {
+  outline: 2px solid #00e5ff;
+  outline-offset: 1px;
+}
+
+.swatch-picker {
+  width: 24px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* Drag-and-Drop Overlay & Autosave Recovery Banner */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(15, 23, 42, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.drop-overlay-box {
+  padding: 24px 40px;
+  border: 2px dashed #3b82f6;
+  border-radius: 12px;
+  background: rgba(30, 41, 59, 0.92);
+  color: #e0f2fe;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.recovery-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 38;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: rgba(28, 35, 48, 0.95);
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: #fef3c7;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}

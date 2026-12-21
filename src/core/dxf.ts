@@ -11,9 +11,10 @@ import {
   LineType,
   RawDxfEntity,
   TextEntity,
+  Vec2,
   genId,
 } from './types';
-import { getEntityPoint, normalizeAngle, sampleSplinePoints } from './math';
+import { getEntityPoint, normalizeAngle, rotatePoint, sampleSplinePoints } from './math';
 
 const ACI_PALETTE: Record<number, string> = {
   1: '#ff4d4f', // Red
@@ -165,6 +166,294 @@ function lwPolylineToEntities(
   return out;
 }
 
+function parseSplineEntity(
+  pairs: Pair[],
+  layer: string,
+  color?: string,
+  lineType?: LineType
+): CadEntity | null {
+  const fitPts: Vec2[] = [];
+  const ctrlPts: Vec2[] = [];
+  let closed = false;
+  let curFit: Vec2 | null = null;
+  let curCtrl: Vec2 | null = null;
+
+  for (const p of pairs) {
+    if (p.code === 70) {
+      if ((parseInt(p.value, 10) & 1) === 1) closed = true;
+    } else if (p.code === 11) {
+      if (curFit) fitPts.push(curFit);
+      curFit = { x: parseFloat(p.value) || 0, y: 0 };
+    } else if (p.code === 21 && curFit) {
+      curFit.y = parseFloat(p.value) || 0;
+    } else if (p.code === 10) {
+      if (curCtrl) ctrlPts.push(curCtrl);
+      curCtrl = { x: parseFloat(p.value) || 0, y: 0 };
+    } else if (p.code === 20 && curCtrl) {
+      curCtrl.y = parseFloat(p.value) || 0;
+    }
+  }
+  if (curFit) fitPts.push(curFit);
+  if (curCtrl) ctrlPts.push(curCtrl);
+
+  const pts = fitPts.length >= 2 ? fitPts : ctrlPts;
+  if (pts.length < 2) return null;
+  return {
+    id: genId('sp'),
+    type: 'spline',
+    layer,
+    color,
+    lineType,
+    points: pts,
+    closed,
+  };
+}
+
+function parseEllipseEntity(
+  pairs: Pair[],
+  layer: string,
+  color?: string,
+  lineType?: LineType
+): CadEntity | null {
+  const getNum = (code: number, def = 0) => {
+    const raw = pairs.find((x) => x.code === code)?.value;
+    const n = raw !== undefined ? parseFloat(raw) : NaN;
+    return Number.isFinite(n) ? n : def;
+  };
+  const cx = getNum(10, 0);
+  const cy = getNum(20, 0);
+  const mx = getNum(11, 10);
+  const my = getNum(21, 0);
+  const ratio = Math.max(0.01, getNum(40, 0.5));
+  const startParam = getNum(41, 0);
+  const endParam = getNum(42, Math.PI * 2);
+
+  const a = Math.hypot(mx, my);
+  if (a < 1e-4) return null;
+  const b = a * ratio;
+  const rot = Math.atan2(my, mx);
+  const cosR = Math.cos(rot);
+  const sinR = Math.sin(rot);
+
+  let sweep = endParam - startParam;
+  if (sweep <= 1e-4) sweep += Math.PI * 2;
+  const isClosed = Math.abs(sweep - Math.PI * 2) < 1e-3;
+  const steps = Math.max(12, Math.round((sweep / (Math.PI * 2)) * 36));
+  const pts: Vec2[] = [];
+  for (let k = 0; k <= (isClosed ? steps - 1 : steps); k++) {
+    const t = startParam + (sweep * k) / steps;
+    const lx = a * Math.cos(t);
+    const ly = b * Math.sin(t);
+    pts.push({
+      x: cx + lx * cosR - ly * sinR,
+      y: cy + lx * sinR + ly * cosR,
+    });
+  }
+  return {
+    id: genId('sp'),
+    type: 'spline',
+    layer,
+    color,
+    lineType,
+    points: pts,
+    closed: isClosed,
+  };
+}
+
+function transformBlockEntity(
+  e: CadEntity,
+  insX: number,
+  insY: number,
+  sx: number,
+  sy: number,
+  rotDeg: number,
+  overrideLayer: string
+): CadEntity {
+  const rad = (rotDeg * Math.PI) / 180;
+  const tx = (p: Vec2): Vec2 => {
+    const scaled = { x: p.x * sx, y: p.y * sy };
+    const rotated = rotatePoint(scaled, { x: 0, y: 0 }, rad);
+    return { x: rotated.x + insX, y: rotated.y + insY };
+  };
+  const layer = e.layer === '0' ? overrideLayer : e.layer;
+  const avgScale = (Math.abs(sx) + Math.abs(sy)) * 0.5 || 1;
+  if (e.type === 'line') {
+    const p1 = tx({ x: e.x1, y: e.y1 });
+    const p2 = tx({ x: e.x2, y: e.y2 });
+    return { ...e, id: genId('ln'), layer, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+  }
+  if (e.type === 'circle') {
+    const c = tx({ x: e.cx, y: e.cy });
+    return { ...e, id: genId('cir'), layer, cx: c.x, cy: c.y, r: Math.max(0.05, e.r * avgScale) };
+  }
+  if (e.type === 'arc') {
+    const c = tx({ x: e.cx, y: e.cy });
+    return {
+      ...e,
+      id: genId('arc'),
+      layer,
+      cx: c.x,
+      cy: c.y,
+      r: Math.max(0.05, e.r * avgScale),
+      startAngle: normalizeAngle(e.startAngle + rad),
+      endAngle: normalizeAngle(e.endAngle + rad),
+    };
+  }
+  if (e.type === 'spline') {
+    return { ...e, id: genId('sp'), layer, points: e.points.map(tx) };
+  }
+  if (e.type === 'point') {
+    const p = tx({ x: e.x, y: e.y });
+    return { ...e, id: genId('pt'), layer, x: p.x, y: p.y };
+  }
+  if (e.type === 'text') {
+    const p = tx({ x: e.x, y: e.y });
+    return { ...e, id: genId('txt'), layer, x: p.x, y: p.y, height: Math.max(1, e.height * avgScale), rotation: (e.rotation || 0) + rotDeg };
+  }
+  return { ...e, id: genId('e'), layer };
+}
+
+function parseSingleDxfEntity(
+  dxfType: string,
+  entPairs: Pair[],
+  layersMap: Map<string, Layer>,
+  blocksMap: Map<string, CadEntity[]>
+): { parsed: CadEntity[]; raw?: RawDxfEntity } {
+  const getStr = (code: number, def = '') => entPairs.find((x) => x.code === code)?.value ?? def;
+  const getNum = (code: number, def = 0) => {
+    const raw = entPairs.find((x) => x.code === code)?.value;
+    const n = raw !== undefined ? parseFloat(raw) : NaN;
+    return Number.isFinite(n) ? n : def;
+  };
+
+  const layer = getStr(8, '0') || '0';
+  if (!layersMap.has(layer)) {
+    layersMap.set(layer, {
+      name: layer,
+      color: '#e6edf3',
+      aci: 7,
+      lineType: 'CONTINUOUS',
+      lineWeight: 0.25,
+      visible: true,
+      locked: false,
+    });
+  }
+
+  const aciRaw = entPairs.find((x) => x.code === 62)?.value;
+  const color = aciRaw && parseInt(aciRaw, 10) !== 256 ? aciToHex(parseInt(aciRaw, 10)) : undefined;
+  const ltRaw = entPairs.find((x) => x.code === 6)?.value;
+  const lineType = ltRaw && ltRaw.toUpperCase() !== 'BYLAYER' ? normalizeLineType(ltRaw) : undefined;
+  const construction = lineType === 'CENTER' || layer === '中心线';
+
+  if (dxfType === 'LINE') {
+    return {
+      parsed: [
+        {
+          id: genId('ln'),
+          type: 'line',
+          layer,
+          color,
+          lineType,
+          construction,
+          x1: getNum(10),
+          y1: getNum(20),
+          x2: getNum(11),
+          y2: getNum(21),
+        },
+      ],
+    };
+  }
+  if (dxfType === 'CIRCLE') {
+    return {
+      parsed: [
+        {
+          id: genId('cir'),
+          type: 'circle',
+          layer,
+          color,
+          lineType,
+          construction,
+          cx: getNum(10),
+          cy: getNum(20),
+          r: Math.max(0.05, getNum(40, 10)),
+        },
+      ],
+    };
+  }
+  if (dxfType === 'ARC') {
+    return {
+      parsed: [
+        {
+          id: genId('arc'),
+          type: 'arc',
+          layer,
+          color,
+          lineType,
+          construction,
+          cx: getNum(10),
+          cy: getNum(20),
+          r: Math.max(0.05, getNum(40, 10)),
+          startAngle: (getNum(50, 0) * Math.PI) / 180,
+          endAngle: (getNum(51, 90) * Math.PI) / 180,
+        },
+      ],
+    };
+  }
+  if (dxfType === 'LWPOLYLINE') {
+    return { parsed: lwPolylineToEntities(entPairs, layer, color, lineType) };
+  }
+  if (dxfType === 'SPLINE') {
+    const sp = parseSplineEntity(entPairs, layer, color, lineType);
+    return sp ? { parsed: [sp] } : { parsed: [], raw: { dxfType, layer, rawPairs: entPairs } };
+  }
+  if (dxfType === 'ELLIPSE') {
+    const el = parseEllipseEntity(entPairs, layer, color, lineType);
+    return el ? { parsed: [el] } : { parsed: [], raw: { dxfType, layer, rawPairs: entPairs } };
+  }
+  if (dxfType === 'POINT') {
+    return {
+      parsed: [{ id: genId('pt'), type: 'point', layer, color, x: getNum(10), y: getNum(20) }],
+    };
+  }
+  if (dxfType === 'TEXT' || dxfType === 'MTEXT') {
+    const text = dxfType === 'MTEXT' ? cleanMText(getStr(1, '')) : getStr(1, '');
+    if (text) {
+      return {
+        parsed: [
+          {
+            id: genId('txt'),
+            type: 'text',
+            layer,
+            color,
+            x: getNum(10),
+            y: getNum(20),
+            text,
+            height: Math.max(1, getNum(40, 5)),
+            rotation: getNum(50, 0),
+          },
+        ],
+      };
+    }
+    return { parsed: [] };
+  }
+  if (dxfType === 'INSERT') {
+    const blockName = getStr(2, '');
+    const blockEnts = blocksMap.get(blockName);
+    if (blockEnts && blockEnts.length > 0) {
+      const insX = getNum(10, 0);
+      const insY = getNum(20, 0);
+      const sx = getNum(41, 1) || 1;
+      const sy = getNum(42, 1) || 1;
+      const rot = getNum(50, 0);
+      return {
+        parsed: blockEnts.map((be) => transformBlockEntity(be, insX, insY, sx, sy, rot, layer)),
+      };
+    }
+    return { parsed: [], raw: { dxfType, layer, rawPairs: entPairs } };
+  }
+  return { parsed: [], raw: { dxfType, layer, rawPairs: entPairs } };
+}
+
 export function parseDxf(content: string): CadDocument {
   const pairs = tokenizeDxf(content);
   const layersMap = new Map<string, Layer>();
@@ -173,10 +462,12 @@ export function parseDxf(content: string): CadDocument {
   const entities: CadEntity[] = [];
   const rawDxfEntities: RawDxfEntity[] = [];
   const rawDxfBlocks: string[] = [];
+  const blocksMap = new Map<string, CadEntity[]>();
   let metaChunks: string[] = [];
 
   let i = 0;
   let currentSection = '';
+  let currentBlockName: string | null = null;
 
   while (i < pairs.length) {
     const p = pairs[i];
@@ -242,6 +533,42 @@ export function parseDxf(content: string): CadDocument {
       continue;
     }
 
+    if (currentSection === 'BLOCKS' && p.code === 0) {
+      const tag = p.value.toUpperCase();
+      if (tag === 'BLOCK') {
+        i++;
+        let bName = '';
+        while (i < pairs.length && pairs[i].code !== 0) {
+          if (pairs[i].code === 2) bName = pairs[i].value;
+          i++;
+        }
+        currentBlockName = bName || null;
+        if (currentBlockName && !blocksMap.has(currentBlockName)) {
+          blocksMap.set(currentBlockName, []);
+        }
+        continue;
+      }
+      if (tag === 'ENDBLK') {
+        currentBlockName = null;
+        i++;
+        while (i < pairs.length && pairs[i].code !== 0) i++;
+        continue;
+      }
+      if (currentBlockName && tag !== 'ENDSEC' && tag !== 'EOF') {
+        i++;
+        const entPairs: Pair[] = [];
+        while (i < pairs.length && pairs[i].code !== 0) {
+          entPairs.push(pairs[i]);
+          i++;
+        }
+        const { parsed } = parseSingleDxfEntity(tag, entPairs, layersMap, blocksMap);
+        if (parsed.length > 0) {
+          blocksMap.get(currentBlockName)!.push(...parsed);
+        }
+        continue;
+      }
+    }
+
     if (currentSection === 'ENTITIES' && p.code === 0 && p.value !== 'ENDSEC' && p.value !== 'EOF') {
       const dxfType = p.value.toUpperCase();
       i++;
@@ -251,101 +578,9 @@ export function parseDxf(content: string): CadDocument {
         i++;
       }
 
-      const getStr = (code: number, def = '') => entPairs.find((x) => x.code === code)?.value ?? def;
-      const getNum = (code: number, def = 0) => {
-        const raw = entPairs.find((x) => x.code === code)?.value;
-        const n = raw !== undefined ? parseFloat(raw) : NaN;
-        return Number.isFinite(n) ? n : def;
-      };
-
-      const layer = getStr(8, '0') || '0';
-      if (!layersMap.has(layer)) {
-        layersMap.set(layer, {
-          name: layer,
-          color: '#e6edf3',
-          aci: 7,
-          lineType: 'CONTINUOUS',
-          lineWeight: 0.25,
-          visible: true,
-          locked: false,
-        });
-      }
-
-      const aciRaw = entPairs.find((x) => x.code === 62)?.value;
-      const color = aciRaw && parseInt(aciRaw, 10) !== 256 ? aciToHex(parseInt(aciRaw, 10)) : undefined;
-      const ltRaw = entPairs.find((x) => x.code === 6)?.value;
-      const lineType = ltRaw && ltRaw.toUpperCase() !== 'BYLAYER' ? normalizeLineType(ltRaw) : undefined;
-      const construction = lineType === 'CENTER' || layer === '中心线';
-
-      if (dxfType === 'LINE') {
-        entities.push({
-          id: genId('ln'),
-          type: 'line',
-          layer,
-          color,
-          lineType,
-          construction,
-          x1: getNum(10),
-          y1: getNum(20),
-          x2: getNum(11),
-          y2: getNum(21),
-        });
-      } else if (dxfType === 'CIRCLE') {
-        entities.push({
-          id: genId('cir'),
-          type: 'circle',
-          layer,
-          color,
-          lineType,
-          construction,
-          cx: getNum(10),
-          cy: getNum(20),
-          r: Math.max(0.05, getNum(40, 10)),
-        });
-      } else if (dxfType === 'ARC') {
-        entities.push({
-          id: genId('arc'),
-          type: 'arc',
-          layer,
-          color,
-          lineType,
-          construction,
-          cx: getNum(10),
-          cy: getNum(20),
-          r: Math.max(0.05, getNum(40, 10)),
-          startAngle: (getNum(50, 0) * Math.PI) / 180,
-          endAngle: (getNum(51, 90) * Math.PI) / 180,
-        });
-      } else if (dxfType === 'LWPOLYLINE') {
-        entities.push(...lwPolylineToEntities(entPairs, layer, color, lineType));
-      } else if (dxfType === 'POINT') {
-        entities.push({
-          id: genId('pt'),
-          type: 'point',
-          layer,
-          color,
-          x: getNum(10),
-          y: getNum(20),
-        });
-      } else if (dxfType === 'TEXT' || dxfType === 'MTEXT') {
-        const text = dxfType === 'MTEXT' ? cleanMText(getStr(1, '')) : getStr(1, '');
-        if (text) {
-          entities.push({
-            id: genId('txt'),
-            type: 'text',
-            layer,
-            color,
-            x: getNum(10),
-            y: getNum(20),
-            text,
-            height: Math.max(1, getNum(40, 5)),
-            rotation: getNum(50, 0),
-          });
-        }
-      } else {
-        // Preserve unsupported entities (HATCH, SPLINE, INSERT, DIMENSION, ELLIPSE, etc.) losslessly
-        rawDxfEntities.push({ dxfType, layer, rawPairs: entPairs });
-      }
+      const { parsed, raw } = parseSingleDxfEntity(dxfType, entPairs, layersMap, blocksMap);
+      if (parsed.length > 0) entities.push(...parsed);
+      if (raw) rawDxfEntities.push(raw);
       continue;
     }
 

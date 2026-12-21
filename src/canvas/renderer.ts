@@ -75,6 +75,11 @@ function resolveColor(
 ): string {
   if (state.selectedIds.has(e.id)) return '#00e5ff';
   if (state.hoveredId === e.id) return '#ffd166';
+  // Explicit custom entity color always takes priority (except over-defined conflict red)
+  if (e.color) {
+    if (state.colorByStatus && (state.entityStates[e.id] === 'over')) return '#ff5252';
+    return e.color;
+  }
   if (e.construction) return '#ff8b60';
   if (e.type === 'dimension') return '#7ee787';
   if (state.colorByStatus && (e.type === 'line' || e.type === 'circle' || e.type === 'arc' || e.type === 'point' || e.type === 'spline')) {
@@ -83,7 +88,6 @@ function resolveColor(
     if (st === 'fully') return '#f0f6fc';
     return '#4da6ff'; // SOLIDWORKS Under-defined Blue
   }
-  if (e.color) return e.color;
   return layerMap.get(e.layer)?.color || '#e6edf3';
 }
 
