@@ -13,6 +13,7 @@ import {
   TAU,
   angleSweepCCW,
   arcPoint,
+  computeBounds,
   dist,
   distToEntity,
   intersectEntities,
@@ -963,4 +964,42 @@ export function scaleSelectedEntities(
     changed: true,
     message: `已缩放 ${selSet.size} 个图元 (×${factor.toFixed(3)})`,
   };
+}
+
+/**
+ * Recenter all entities so their bounding box center sits precisely at Origin (0, 0).
+ * Ensures imported DXF/DWG drawings from arbitrary world coordinates align cleanly with 3D origin planes.
+ */
+export function recenterEntitiesToOrigin(
+  entities: CadEntity[],
+  constraints: Constraint[]
+): { entities: CadEntity[]; constraints: Constraint[]; shifted: boolean; offset: Vec2 } {
+  const b = computeBounds(entities);
+  if (!b) return { entities, constraints, shifted: false, offset: { x: 0, y: 0 } };
+  const cx = (b.minX + b.maxX) * 0.5;
+  const cy = (b.minY + b.maxY) * 0.5;
+  if (Math.hypot(cx, cy) < 0.5) {
+    return { entities, constraints, shifted: false, offset: { x: 0, y: 0 } };
+  }
+  const dx = -cx;
+  const dy = -cy;
+  const nextEntities = entities.map((e): CadEntity => {
+    if (e.type === 'line') {
+      return { ...e, x1: e.x1 + dx, y1: e.y1 + dy, x2: e.x2 + dx, y2: e.y2 + dy };
+    }
+    if (e.type === 'circle' || e.type === 'arc') {
+      return { ...e, cx: e.cx + dx, cy: e.cy + dy };
+    }
+    if (e.type === 'point' || e.type === 'text') {
+      return { ...e, x: e.x + dx, y: e.y + dy };
+    }
+    if (e.type === 'spline') {
+      return { ...e, points: e.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) };
+    }
+    return { ...e, offsetX: e.offsetX + dx, offsetY: e.offsetY + dy };
+  });
+  const nextConstraints = constraints.map((c) =>
+    c.anchor ? { ...c, anchor: { x: c.anchor.x + dx, y: c.anchor.y + dy } } : c
+  );
+  return { entities: nextEntities, constraints: nextConstraints, shifted: true, offset: { x: dx, y: dy } };
 }

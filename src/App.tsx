@@ -20,6 +20,7 @@ import {
   circularPatternEntities,
   linearPatternEntities,
   pruneOrphans,
+  recenterEntitiesToOrigin,
   rotateSelectedEntities,
   scaleSelectedEntities,
   translateEntities,
@@ -860,9 +861,19 @@ export const App: React.FC = () => {
       }
 
       const parsed = parseDxf(content);
+      const centered = recenterEntitiesToOrigin(parsed.entities, parsed.constraints);
+      parsed.entities = centered.entities;
+      parsed.constraints = centered.constraints;
       parsed.filePath = filePath;
       const label = extractBaseName(filePath);
       const fitView = computeFitTransform(parsed.entities);
+
+      if (centered.shifted) {
+        logAction('FILE', `导入图纸自动归位至原点: ${label}`, {
+          offsetX: Number(centered.offset.x.toFixed(2)),
+          offsetY: Number(centered.offset.y.toFixed(2)),
+        });
+      }
 
       // If current tab is completely blank and untitled, reuse it; otherwise open in a new tab!
       if (currentTab.doc.entities.length === 0 && !currentTab.doc.filePath && !currentTab.dirty) {
@@ -891,7 +902,11 @@ export const App: React.FC = () => {
       }
       setSelectedIds(new Set());
       setSelectedPoints([]);
-      showToast(`已打开 ${label}（${parsed.entities.length} 个图元）`);
+      showToast(
+        centered.shifted
+          ? `已打开 ${label}（${parsed.entities.length} 个图元，已自动归位至坐标原点）`
+          : `已打开 ${label}（${parsed.entities.length} 个图元）`
+      );
     },
     [currentTab, updateActiveTab, showToast]
   );

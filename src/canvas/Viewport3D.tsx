@@ -335,6 +335,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const planesGroupRef = useRef<THREE.Group | null>(null);
   const hoverHighlightRef = useRef<THREE.Mesh | null>(null);
   const selectHighlightRef = useRef<THREE.Mesh | null>(null);
+  const hadSolidRef = useRef<boolean>(false);
 
   const [wireframe, setWireframe] = useState(false);
   const [showPlanes, setShowPlanes] = useState(true);
@@ -1532,7 +1533,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
     solidMeshRef.current = null;
 
-    if (!mesh || mesh.vertices.length === 0) return;
+    if (!mesh || mesh.vertices.length === 0) {
+      hadSolidRef.current = false;
+      return;
+    }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(mesh.vertices, 3));
@@ -1559,6 +1563,27 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       const edgeMat = new THREE.LineBasicMaterial({ color: 0x0f172a });
       group.add(new THREE.LineSegments(edgeGeo, edgeMat));
     }
+
+    // Auto-frame camera when a 3D solid is first created or jumps far away from current camera target
+    const cam = cameraRef.current;
+    const ctrl = controlsRef.current;
+    if (cam && ctrl) {
+      const box = new THREE.Box3().setFromObject(group);
+      if (!box.isEmpty()) {
+        const center = new THREE.Vector3();
+        box.getCenter(center);
+        const sp = new THREE.Sphere();
+        box.getBoundingSphere(sp);
+        const r = Math.max(25, sp.radius);
+        if (!hadSolidRef.current || ctrl.target.distanceTo(center) > r * 1.6) {
+          const d = r * 2.8;
+          ctrl.target.copy(center);
+          cam.position.set(center.x + d * 0.72, center.y - d * 0.72, center.z + d * 0.62);
+          ctrl.update();
+        }
+      }
+    }
+    hadSolidRef.current = true;
   }, [mesh, wireframe]);
 
   const setPresetView = (kind: 'iso' | 'front' | 'top' | 'right' | 'normal' | 'fit') => {

@@ -11,6 +11,7 @@ import {
   offsetEntity,
   powerTrimAtSegment,
   pruneOrphans,
+  recenterEntitiesToOrigin,
   rotateSelectedEntities,
   scaleSelectedEntities,
   translateEntities,
@@ -346,5 +347,16 @@ describe('SolidCAD Native DXF Read/Write', () => {
     expect(60 - (cSolved.cy + cSolved.r)).toBeCloseTo(5, 2);
     // Right rim (cx + r) should be 4mm left of rightEdge (x = 100) => cx = 100 - 4 - 7.5 = 88.5
     expect(100 - (cSolved.cx + cSolved.r)).toBeCloseTo(4, 2);
+  });
+
+  it('recenters far-away imported DXF entities cleanly to Origin (0,0)', () => {
+    const l1: LineEntity = { id: 'l1', type: 'line', layer: '0', x1: 50000, y1: 30000, x2: 50100, y2: 30000 };
+    const l2: LineEntity = { id: 'l2', type: 'line', layer: '0', x1: 50100, y1: 30000, x2: 50100, y2: 30060 };
+    const res = recenterEntitiesToOrigin([l1, l2], []);
+    expect(res.shifted).toBe(true);
+    const b1 = res.entities[0] as LineEntity;
+    expect(b1.x1).toBeCloseTo(-50, 3);
+    expect(b1.x2).toBeCloseTo(50, 3);
+    expect(b1.y1).toBeCloseTo(-30, 3);
   });
 });
