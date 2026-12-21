@@ -40,6 +40,7 @@ interface Viewport3DProps {
   onSelectChange: (ids: Set<string>) => void;
   onAddSketchBundle: (entities: CadEntity[], constraints: Constraint[], toast?: string) => void;
   onEditDimension: (dim: DimensionEntity, screenPos: Vec2) => void;
+  onMoveThreadedHole?: (featureId: string, holeIndex: number, newPos: Vec2) => void;
   onCancelTool: () => void;
 }
 
@@ -318,6 +319,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   onSelectChange,
   onAddSketchBundle,
   onEditDimension,
+  onMoveThreadedHole,
   onCancelTool,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -344,8 +346,31 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const [liveReadout, setLiveReadout] = useState<string>('');
   const [dimBadges, setDimBadges] = useState<Array<{ dim: DimensionEntity; sx: number; sy: number; text: string }>>([]);
   const [threadBadges, setThreadBadges] = useState<Array<{ key: string; sx: number; sy: number; text: string }>>([]);
-  const [dimFirstPick, setDimFirstPick] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null>(null);
-  const [hoverTarget, setHoverTarget] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null>(null);
+  const [dimFirstPick, setDimFirstPick] = useState<{
+    kind: 'sketch' | 'solidEdge' | 'threadedHole';
+    entity: CadEntity;
+    pickPt: Vec2;
+    featureId?: string;
+    holeIndex?: number;
+  } | null>(null);
+  const [hoverTarget, setHoverTarget] = useState<{
+    kind: 'sketch' | 'solidEdge' | 'threadedHole';
+    entity: CadEntity;
+    featureId?: string;
+    holeIndex?: number;
+  } | null>(null);
+  const [holeDimEdit, setHoleDimEdit] = useState<{
+    featureId: string;
+    holeIndex: number;
+    axis: 'x' | 'y';
+    refCoord: number;
+    sideSign: 1 | -1;
+    rimOffset: number;
+    curPos: Vec2;
+    screenPos: Vec2;
+    inputVal: string;
+    title: string;
+  } | null>(null);
 
   const solidRefEdges = React.useMemo(
     () => extractCoplanarSolidEdges(mesh, selectedFace),
@@ -371,8 +396,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   selectedIdsRef.current = selectedIds;
   const drawStartRef = useRef(drawStart);
   drawStartRef.current = drawStart;
-  const callbacksRef = useRef({ onSelectFace, onSelectFacesChange, onSelectChange, onAddSketchBundle, onEditDimension, onCancelTool });
-  callbacksRef.current = { onSelectFace, onSelectFacesChange, onSelectChange, onAddSketchBundle, onEditDimension, onCancelTool };
+  const callbacksRef = useRef({ onSelectFace, onSelectFacesChange, onSelectChange, onAddSketchBundle, onEditDimension, onMoveThreadedHole, onCancelTool });
+  callbacksRef.current = { onSelectFace, onSelectFacesChange, onSelectChange, onAddSketchBundle, onEditDimension, onMoveThreadedHole, onCancelTool };
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
 
   const isSketching3D = SKETCH_TOOLS_3D.has(activeTool);
@@ -562,14 +587,22 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       return { classified, normal, point: hit.point };
     };
 
-    const findHoveredTarget = (pt: Vec2): { kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null => {
+    const findHoveredTarget = (
+      pt: Vec2
+    ): {
+      kind: 'sketch' | 'solidEdge' | 'threadedHole';
+      entity: CadEntity;
+      featureId?: string;
+      holeIndex?: number;
+    } | null => {
       const camDist = camera.position.distanceTo(controls.target);
-      const pickTol = Math.max(4.5, camDist * 0.028);
+      const pickTol = Math.max(5.0, camDist * 0.03);
       let bestSketch: { ent: CadEntity; d: number } | null = null;
       for (const ent of sketchEntitiesRef.current) {
         if (ent.type === 'dimension' || ent.type === 'text') continue;
         const r = distToEntity(pt, ent);
-        if (r.distance < pickTol && (!bestSketch || r.distance < bestSketch.d)) {
+        const effTol = ent.type === 'point' ? Math.max(pickTol, 8.5) : pickTol;
+        if (r.distance < effTol && (!bestSketch || r.distance < bestSketch.d)) {
           bestSketch = { ent, d: r.distance };
         }
       }
@@ -580,13 +613,46 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           bestSolidEdge = { ent: edge, d: r.distance };
         }
       }
-      if (bestSketch && (!bestSolidEdge || bestSketch.d <= bestSolidEdge.d)) {
-        return { kind: 'sketch', entity: bestSketch.ent };
+      // Also detect existing threaded holes on the active face so Smart Dimension can pick & drive them!
+      let bestHole: { ent: CircleEntity; d: number; featureId: string; holeIndex: number } | null = null;
+      const face = selectedFaceRef.current;
+      for (const feat of features3dRef.current) {
+        if (feat.suppressed || feat.kind !== 'threadedHole') continue;
+        if (feat.plane !== face.plane || Math.abs(feat.planeOffset - face.planeOffset) > 0.25) continue;
+        const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5];
+        const rHole = (feat.nominalDia ?? spec.nominalDia) * 0.5;
+        (feat.holePoints || []).forEach((hp, idx) => {
+          const dCenter = Math.hypot(pt.x - hp.x, pt.y - hp.y);
+          const dRim = Math.abs(dCenter - rHole);
+          const dBest = Math.min(dCenter, dRim);
+          if (dBest < Math.max(pickTol, rHole + 2) && (!bestHole || dBest < bestHole.d)) {
+            bestHole = {
+              ent: { id: `th_${feat.id}_${idx}`, type: 'circle', layer: '轮廓线', cx: hp.x, cy: hp.y, r: rHole },
+              d: dBest,
+              featureId: feat.id,
+              holeIndex: idx,
+            };
+          }
+        });
       }
-      if (bestSolidEdge) {
-        return { kind: 'solidEdge', entity: bestSolidEdge.ent };
+
+      const cands: Array<{
+        kind: 'sketch' | 'solidEdge' | 'threadedHole';
+        entity: CadEntity;
+        d: number;
+        featureId?: string;
+        holeIndex?: number;
+      }> = [];
+      if (bestSketch) cands.push({ kind: 'sketch', entity: bestSketch.ent, d: bestSketch.d });
+      if (bestHole) {
+        const h = bestHole as { ent: CircleEntity; d: number; featureId: string; holeIndex: number };
+        cands.push({ kind: 'threadedHole', entity: h.ent, d: h.d, featureId: h.featureId, holeIndex: h.holeIndex });
       }
-      return null;
+      if (bestSolidEdge) cands.push({ kind: 'solidEdge', entity: bestSolidEdge.ent, d: bestSolidEdge.d });
+      if (cands.length === 0) return null;
+      cands.sort((a, b) => a.d - b.d);
+      const top = cands[0];
+      return { kind: top.kind, entity: top.entity, featureId: top.featureId, holeIndex: top.holeIndex };
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -659,46 +725,24 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const pt = rayToActiveFace(e.clientX, e.clientY);
         if (!pt) return;
 
-        // Smart Dimension directly on 3D face sketch entities AND 3D solid boundary edges!
+        // Smart Dimension directly on 3D face sketch entities, 3D solid edges, AND existing 3D threaded holes!
         if (tool === 'dimension') {
-          const camDist = camera.position.distanceTo(controls.target);
-          const pickTol = Math.max(4.5, camDist * 0.028);
-          let bestSketch: { ent: CadEntity; d: number } | null = null;
-          for (const ent of sketchEntitiesRef.current) {
-            if (ent.type === 'dimension' || ent.type === 'text') continue;
-            const r = distToEntity(pt, ent);
-            if (r.distance < pickTol && (!bestSketch || r.distance < bestSketch.d)) {
-              bestSketch = { ent, d: r.distance };
-            }
-          }
-          let bestSolidEdge: { ent: LineEntity; d: number } | null = null;
-          for (const edge of solidRefEdgesRef.current) {
-            const r = distToSegment(pt, edge);
-            if (r.distance < pickTol && (!bestSolidEdge || r.distance < bestSolidEdge.d)) {
-              bestSolidEdge = { ent: edge, d: r.distance };
-            }
-          }
-
-          const pick: { kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null =
-            bestSketch && (!bestSolidEdge || bestSketch.d <= bestSolidEdge.d)
-              ? { kind: 'sketch', entity: bestSketch.ent, pickPt: pt }
-              : bestSolidEdge
-                ? { kind: 'solidEdge', entity: bestSolidEdge.ent, pickPt: pt }
-                : null;
+          const hitTarget = findHoveredTarget(pt);
+          const pick = hitTarget ? { ...hitTarget, pickPt: pt } : null;
 
           const rect = renderer.domElement.getBoundingClientRect();
           const sp = { x: e.clientX - rect.left, y: e.clientY - rect.top };
           const first = dimFirstPickRef.current;
 
-          // Step 1: Nothing picked yet -> store first pick (sketch entity or 3D solid edge!)
+          // Step 1: Nothing picked yet -> store first pick
           if (!first) {
             if (!pick) return;
             setDimFirstPick(pick);
             return;
           }
 
-          // Step 2: Second click is empty space (or same sketch entity) -> place single-entity length/diameter dimension!
-          if (!pick || (pick.kind === 'sketch' && first.kind === 'sketch' && pick.entity.id === first.entity.id)) {
+          // Step 2: Second click is empty space (or same entity) -> single-entity length/diameter dimension
+          if (!pick || (pick.kind === first.kind && pick.entity.id === first.entity.id)) {
             if (first.kind === 'sketch') {
               const target = first.entity;
               if (target.type === 'circle' || target.type === 'arc') {
@@ -754,6 +798,72 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             return;
           }
 
+          // Step 2.5: Direct Smart Dimension on an EXISTING 3D Threaded Hole <-> Solid Edge / Line / Another Threaded Hole!
+          const holePick =
+            first.kind === 'threadedHole'
+              ? first
+              : pick.kind === 'threadedHole'
+                ? pick
+                : null;
+          const otherForHole = holePick === first ? pick : first;
+          if (holePick && holePick.entity.type === 'circle' && holePick.featureId !== undefined && holePick.holeIndex !== undefined) {
+            const hCir = holePick.entity;
+            if (otherForHole.entity.type === 'line') {
+              const refL = otherForHole.entity;
+              const isVertEdge = Math.abs(refL.x2 - refL.x1) < Math.abs(refL.y2 - refL.y1);
+              const axis: 'x' | 'y' = isVertEdge ? 'x' : 'y';
+              const refCoord = isVertEdge ? (refL.x1 + refL.x2) * 0.5 : (refL.y1 + refL.y2) * 0.5;
+              const curCoord = isVertEdge ? hCir.cx : hCir.cy;
+              const sideSign: 1 | -1 = curCoord >= refCoord ? 1 : -1;
+              const dFromCenter = Math.hypot(holePick.pickPt.x - hCir.cx, holePick.pickPt.y - hCir.cy);
+              const isRim = dFromCenter >= hCir.r * 0.45;
+              const rimOffset = isRim ? hCir.r : 0;
+              const curDist = Math.max(0, Math.abs(curCoord - refCoord) - rimOffset);
+              setHoleDimEdit({
+                featureId: holePick.featureId,
+                holeIndex: holePick.holeIndex,
+                axis,
+                refCoord,
+                sideSign,
+                rimOffset,
+                curPos: { x: hCir.cx, y: hCir.cy },
+                screenPos: sp,
+                inputVal: Number(curDist.toFixed(2)).toString(),
+                title: isRim
+                  ? `修改螺纹孔边到边线${axis === 'x' ? '水平' : '垂直'}净距 (mm)`
+                  : `修改螺纹孔心到边线${axis === 'x' ? '水平' : '垂直'}距离 (mm)`,
+              });
+              setDimFirstPick(null);
+              return;
+            }
+            if (otherForHole.entity.type === 'circle' || otherForHole.entity.type === 'point') {
+              const refP =
+                otherForHole.entity.type === 'point'
+                  ? { x: otherForHole.entity.x, y: otherForHole.entity.y }
+                  : { x: otherForHole.entity.cx, y: otherForHole.entity.cy };
+              const dx = Math.abs(hCir.cx - refP.x);
+              const dy = Math.abs(hCir.cy - refP.y);
+              const axis: 'x' | 'y' = dx >= dy ? 'x' : 'y';
+              const refCoord = axis === 'x' ? refP.x : refP.y;
+              const curCoord = axis === 'x' ? hCir.cx : hCir.cy;
+              const sideSign: 1 | -1 = curCoord >= refCoord ? 1 : -1;
+              setHoleDimEdit({
+                featureId: holePick.featureId,
+                holeIndex: holePick.holeIndex,
+                axis,
+                refCoord,
+                sideSign,
+                rimOffset: 0,
+                curPos: { x: hCir.cx, y: hCir.cy },
+                screenPos: sp,
+                inputVal: Number(Math.abs(curCoord - refCoord).toFixed(2)).toString(),
+                title: `修改螺纹孔心${axis === 'x' ? '水平' : '垂直'}间距 (mm)`,
+              });
+              setDimFirstPick(null);
+              return;
+            }
+          }
+
           // Step 3: Two distinct picks — supports:
           //   (A) 3D Solid Edge <-> Sketch Circle/Arc/Line/Point
           //   (B) Sketch Line (including existing refLine / rect edge) <-> Sketch Circle/Arc/Line/Point
@@ -784,8 +894,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           const pickB = pick;
 
           // Identify (linePick, otherPick) pair regardless of click order
-          let linePick: { kind: 'sketch' | 'solidEdge'; entity: LineEntity; pickPt: Vec2 } | null = null;
-          let otherPick: { kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null = null;
+          let linePick: { kind: 'sketch' | 'solidEdge' | 'threadedHole'; entity: LineEntity; pickPt: Vec2 } | null = null;
+          let otherPick: { kind: 'sketch' | 'solidEdge' | 'threadedHole'; entity: CadEntity; pickPt: Vec2 } | null = null;
 
           if (pickA.kind === 'solidEdge' && pickA.entity.type === 'line' && pickB.kind === 'sketch') {
             linePick = { kind: 'solidEdge', entity: pickA.entity, pickPt: pickA.pickPt };
@@ -1709,6 +1819,62 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           {tb.text}
         </div>
       ))}
+
+      {/* Inline Threaded Hole Smart Dimension Reposition Popover */}
+      {holeDimEdit && (
+        <div
+          className="dim-popover"
+          style={{
+            left: Math.max(16, Math.min(window.innerWidth - 360, holeDimEdit.screenPos.x + 12)),
+            top: Math.max(16, Math.min(window.innerHeight - 160, holeDimEdit.screenPos.y - 24)),
+          }}
+        >
+          <div className="dim-popover-title">{holeDimEdit.title}</div>
+          <div className="dim-popover-row">
+            <input
+              autoFocus
+              type="number"
+              step={1}
+              value={holeDimEdit.inputVal}
+              onChange={(e) => setHoleDimEdit({ ...holeDimEdit, inputVal: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const v = parseFloat(holeDimEdit.inputVal);
+                  if (Number.isFinite(v) && v >= 0 && onMoveThreadedHole) {
+                    const targetCoord = holeDimEdit.refCoord + holeDimEdit.sideSign * (v + holeDimEdit.rimOffset);
+                    const nextPos: Vec2 =
+                      holeDimEdit.axis === 'x'
+                        ? { x: targetCoord, y: holeDimEdit.curPos.y }
+                        : { x: holeDimEdit.curPos.x, y: targetCoord };
+                    onMoveThreadedHole(holeDimEdit.featureId, holeDimEdit.holeIndex, nextPos);
+                  }
+                  setHoleDimEdit(null);
+                } else if (e.key === 'Escape') {
+                  setHoleDimEdit(null);
+                }
+              }}
+            />
+            <button
+              className="dim-ok"
+              onClick={() => {
+                const v = parseFloat(holeDimEdit.inputVal);
+                if (Number.isFinite(v) && v >= 0 && onMoveThreadedHole) {
+                  const targetCoord = holeDimEdit.refCoord + holeDimEdit.sideSign * (v + holeDimEdit.rimOffset);
+                  const nextPos: Vec2 =
+                    holeDimEdit.axis === 'x'
+                      ? { x: targetCoord, y: holeDimEdit.curPos.y }
+                      : { x: holeDimEdit.curPos.x, y: targetCoord };
+                  onMoveThreadedHole(holeDimEdit.featureId, holeDimEdit.holeIndex, nextPos);
+                }
+                setHoleDimEdit(null);
+              }}
+            >
+              ✓
+            </button>
+            <button className="dim-cancel" onClick={() => setHoleDimEdit(null)}>✕</button>
+          </div>
+        </div>
+      )}
 
       <div ref={hostRef} className="viewport3d-canvas" />
 

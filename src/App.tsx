@@ -1630,6 +1630,24 @@ export const App: React.FC = () => {
               onEditDimension={(dim, screenPos) =>
                 setDimEdit({ dim, screenPos, inputVal: Number(dim.value.toFixed(3)).toString() })
               }
+              onMoveThreadedHole={(featureId, holeIndex, newPos) => {
+                updateActiveTab((t) => ({
+                  ...t,
+                  history: [...t.history.slice(-49), { doc: t.doc, features3d: t.features3d }],
+                  future: [],
+                  dirty: true,
+                  features3d: t.features3d.map((f) => {
+                    if (f.id !== featureId || !f.holePoints) return f;
+                    const nextPts = f.holePoints.map((p, idx) => (idx === holeIndex ? newPos : p));
+                    return { ...f, holePoints: nextPts };
+                  }),
+                }));
+                logAction('FEATURE_3D', `智能尺寸调整螺纹孔位置 (${featureId}[${holeIndex}])`, {
+                  x: Number(newPos.x.toFixed(2)),
+                  y: Number(newPos.y.toFixed(2)),
+                });
+                showToast('已按智能尺寸重新定位 3D 螺纹孔');
+              }}
               onCancelTool={() => setActiveTool('select')}
             />
           ) : (
@@ -2106,10 +2124,26 @@ export const App: React.FC = () => {
                   </div>
                   <div className="pm-hint">
                     {holeCount > 0 ? (
-                      <>已识别 <b style={{ color: '#4ade80' }}>{holeCount} 个</b> 孔位（可继续点击 3D 面加点，或用智能尺寸约束孔位）</>
+                      <>已识别 <b style={{ color: '#4ade80' }}>{holeCount} 个</b> 孔位（可继续点击 3D 面加点，或点下方按钮用智能尺寸定位）</>
                     ) : (
                       <span style={{ color: '#f87171' }}>请直接在 3D 实体面上点击放置孔位点（已自动开启打点工具）</span>
                     )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      className={`qbtn ${activeTool === 'point' ? 'qbtn-primary' : ''}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setActiveTool('point')}
+                    >
+                      + 面上继续打点
+                    </button>
+                    <button
+                      className={`qbtn ${activeTool === 'dimension' ? 'qbtn-primary' : ''}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setActiveTool('dimension')}
+                    >
+                      📏 智能尺寸定位
+                    </button>
                   </div>
                 </>
               );
