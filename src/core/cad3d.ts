@@ -15,13 +15,37 @@ import { dist, pointInPolygon, polygonAreaAndPerimeter } from './math';
 
 export type SketchPlane = 'XY' | 'XZ' | 'YZ';
 
+export interface MetricThreadSpec {
+  name: string;        // e.g. 'M6'
+  nominalDia: number;  // mm, e.g. 6.0
+  pitch: number;       // mm, e.g. 1.0
+  tapDrillDia: number; // mm, standard GB/T / ISO tap drill diameter, e.g. 5.0
+}
+
+export const METRIC_THREAD_SPECS: MetricThreadSpec[] = [
+  { name: 'M2', nominalDia: 2.0, pitch: 0.4, tapDrillDia: 1.6 },
+  { name: 'M2.5', nominalDia: 2.5, pitch: 0.45, tapDrillDia: 2.05 },
+  { name: 'M3', nominalDia: 3.0, pitch: 0.5, tapDrillDia: 2.5 },
+  { name: 'M4', nominalDia: 4.0, pitch: 0.7, tapDrillDia: 3.3 },
+  { name: 'M5', nominalDia: 5.0, pitch: 0.8, tapDrillDia: 4.2 },
+  { name: 'M6', nominalDia: 6.0, pitch: 1.0, tapDrillDia: 5.0 },
+  { name: 'M8', nominalDia: 8.0, pitch: 1.25, tapDrillDia: 6.8 },
+  { name: 'M10', nominalDia: 10.0, pitch: 1.5, tapDrillDia: 8.5 },
+  { name: 'M12', nominalDia: 12.0, pitch: 1.75, tapDrillDia: 10.2 },
+  { name: 'M14', nominalDia: 14.0, pitch: 2.0, tapDrillDia: 12.0 },
+  { name: 'M16', nominalDia: 16.0, pitch: 2.0, tapDrillDia: 14.0 },
+  { name: 'M20', nominalDia: 20.0, pitch: 2.5, tapDrillDia: 17.5 },
+  { name: 'M24', nominalDia: 24.0, pitch: 3.0, tapDrillDia: 21.0 },
+];
+
 export type Feature3DKind =
   | 'extrudeBoss'
   | 'extrudeCut'
   | 'revolveBoss'
   | 'fillet3d'
   | 'chamfer3d'
-  | 'shell3d';
+  | 'shell3d'
+  | 'threadedHole';
 
 export interface TargetFaceRef {
   plane: SketchPlane;
@@ -40,8 +64,13 @@ export interface Feature3D {
   symmetric?: boolean;
   throughAll?: boolean;
   reverseDir?: boolean;
-  radius?: number; // for fillet3d / chamfer3d
+  radius?: number; // for fillet3d / chamfer3d / shell3d thickness
   targetFaces?: TargetFaceRef[]; // for targeted 1-face or 2-face shared-edge 3D fillet/chamfer
+  threadSpec?: string; // e.g. 'M6'
+  tapDrillDia?: number; // mm
+  nominalDia?: number; // mm
+  threadPitch?: number; // mm
+  holePoints?: Vec2[]; // 2D local coordinates on the sketch plane
   suppressed?: boolean;
 }
 
@@ -314,6 +343,48 @@ export async function rebuild3DModel(features: Feature3D[]): Promise<Build3DResu
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           body = (body as any).shell(-t, (f: any) => f.inPlane('XY', body!.boundingBox.bounds[1][2])) as Shape3D;
         }
+      } else if (feat.kind === 'threadedHole') {
+        if (!body) {
+          warnings.push(`「${feat.name}」需要先有实体才能创建螺纹孔`);
+          continue;
+        }
+        const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5]; // M6 default
+        const drillR = Math.max(0.3, (feat.tapDrillDia || spec.tapDrillDia) * 0.5);
+        const pts: Vec2[] =
+          feat.holePoints && feat.holePoints.length > 0
+            ? feat.holePoints
+            : feat.entities
+                .filter((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc')
+                .map((e) =>
+                  e.type === 'point' ? { x: e.x, y: e.y } : { x: e.cx, y: e.cy }
+                );
+        if (pts.length === 0) {
+          warnings.push(`「${feat.name}」未指定螺纹孔定位点`);
+          continue;
+        }
+        const holeCircles: CadEntity[] = pts.map((p, idx) => ({
+          id: `th_${idx}`,
+          type: 'circle',
+          layer: '0',
+          cx: p.x,
+          cy: p.y,
+          r: drillR,
+        }));
+        const cutDepth = feat.throughAll ? 2000 : Math.max(0.5, feat.depth || 15);
+        const cutSym = feat.throughAll ? true : Boolean(feat.symmetric);
+        const holeSolids = buildExtrudedSketchSolid(
+          holeCircles,
+          feat.plane,
+          feat.planeOffset,
+          cutDepth,
+          cutSym,
+          Boolean(feat.reverseDir)
+        );
+        if (!holeSolids) {
+          warnings.push(`「${feat.name}」生成螺纹底孔实体失败`);
+          continue;
+        }
+        body = body.cut(holeSolids) as Shape3D;
       }
     } catch (err) {
       warnings.push(`「${feat.name}」重建失败：${err instanceof Error ? err.message : String(err)}`);

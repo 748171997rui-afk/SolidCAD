@@ -31,6 +31,7 @@ import { findClosedContours } from './core/contours';
 import {
   Feature3D,
   Feature3DKind,
+  METRIC_THREAD_SPECS,
   MeshPayload,
   SketchPlane,
   SolidStats,
@@ -180,6 +181,7 @@ export const App: React.FC = () => {
     radius: string;
     direction: 'forward' | 'reverse' | 'symmetric';
     throughAll: boolean;
+    threadSpec?: string;
   } | null>(null);
   const solid3dRef = useRef<Shape3D | null>(null);
   const [toolParams, setToolParams] = useState<ToolParams>({
@@ -369,6 +371,7 @@ export const App: React.FC = () => {
       throughAll: boolean;
       reverseDir: boolean;
       radius: number;
+      threadSpec?: string;
     }) => {
       const names: Record<Feature3DKind, string> = {
         extrudeBoss: '拉伸凸台',
@@ -377,6 +380,7 @@ export const App: React.FC = () => {
         fillet3d: '3D倒圆角',
         chamfer3d: '3D倒斜角',
         shell3d: '3D抽壳',
+        threadedHole: '螺纹孔',
       };
       // Selected-contour extrusion: if user selected/box-selected specific entities forming closed contour(s), extrude ONLY those!
       let sourceEntities = doc.entities;
@@ -393,9 +397,27 @@ export const App: React.FC = () => {
           : undefined;
 
       const idx = currentTab.features3d.filter((f) => f.kind === opts.kind).length + 1;
+      const tSpec = opts.kind === 'threadedHole'
+        ? METRIC_THREAD_SPECS.find((s) => s.name === opts.threadSpec) || METRIC_THREAD_SPECS[5]
+        : undefined;
+      const holePts: Vec2[] | undefined =
+        opts.kind === 'threadedHole'
+          ? (selectedIds.size > 0
+              ? doc.entities.filter((e) => selectedIds.has(e.id))
+              : doc.entities
+            )
+              .filter((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc')
+              .map((e) => (e.type === 'point' ? { x: e.x, y: e.y } : { x: e.cx, y: e.cy }))
+          : undefined;
+
+      if (opts.kind === 'threadedHole' && (!holePts || holePts.length === 0)) {
+        showToast('请先在当前 3D 面上点击放置至少一个定位点（或画圆作为孔心）');
+        return;
+      }
+
       const newFeat: Feature3D = {
         id: genId('f3d'),
-        name: `${names[opts.kind]}${idx}`,
+        name: tSpec ? `${tSpec.name}螺纹孔${idx}` : `${names[opts.kind]}${idx}`,
         kind: opts.kind,
         plane: opts.plane,
         planeOffset: opts.planeOffset,
@@ -406,6 +428,11 @@ export const App: React.FC = () => {
         reverseDir: opts.reverseDir,
         radius: opts.radius,
         targetFaces,
+        threadSpec: tSpec?.name,
+        tapDrillDia: tSpec?.tapDrillDia,
+        nominalDia: tSpec?.nominalDia,
+        threadPitch: tSpec?.pitch,
+        holePoints: holePts,
         suppressed: false,
       };
       logAction('FEATURE_3D', `创建 3D 特征: ${newFeat.name}`, {
@@ -555,17 +582,38 @@ export const App: React.FC = () => {
     }
   }, [doc, currentTab.features3d, currentTab.label, selectedFace3d, updateActiveTab, showToast]);
 
-  // Live 3D translucent preview payload while Extrude/Cut dialog is open
+  // Live 3D translucent preview payload while Extrude / Cut / ThreadedHole dialog is open
   const previewExtrude3d: PreviewExtrude3D | null = useMemo(() => {
-    if (!pendingFeat3d || (pendingFeat3d.kind !== 'extrudeBoss' && pendingFeat3d.kind !== 'extrudeCut')) {
+    if (
+      !pendingFeat3d ||
+      (pendingFeat3d.kind !== 'extrudeBoss' &&
+        pendingFeat3d.kind !== 'extrudeCut' &&
+        pendingFeat3d.kind !== 'threadedHole')
+    ) {
       return null;
     }
     let sourceEntities = doc.entities;
-    if (selectedIds.size > 0) {
+    if (pendingFeat3d.kind === 'threadedHole') {
+      const spec = METRIC_THREAD_SPECS.find((s) => s.name === pendingFeat3d.threadSpec) || METRIC_THREAD_SPECS[5];
+      const baseList =
+        selectedIds.size > 0 ? doc.entities.filter((e) => selectedIds.has(e.id)) : doc.entities;
+      const pts = baseList
+        .filter((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc')
+        .map((e) => (e.type === 'point' ? { x: e.x, y: e.y } : { x: e.cx, y: e.cy }));
+      if (pts.length === 0) return null;
+      sourceEntities = pts.map((p, idx) => ({
+        id: `prev_th_${idx}`,
+        type: 'circle' as const,
+        layer: '0',
+        cx: p.x,
+        cy: p.y,
+        r: spec.tapDrillDia * 0.5,
+      }));
+    } else if (selectedIds.size > 0) {
       const picked = doc.entities.filter((e) => selectedIds.has(e.id));
       if (findClosedContours(picked).length > 0) sourceEntities = picked;
     }
-    const d = pendingFeat3d.throughAll ? 200 : Math.max(0.2, parseFloat(pendingFeat3d.depth) || 20);
+    const d = pendingFeat3d.throughAll ? 200 : Math.max(0.2, parseFloat(pendingFeat3d.depth) || 15);
     const isSym = pendingFeat3d.throughAll || pendingFeat3d.direction === 'symmetric';
     const isRev =
       pendingFeat3d.direction === 'reverse'
@@ -577,7 +625,7 @@ export const App: React.FC = () => {
       depth: d,
       symmetric: isSym,
       reverseDir: isRev,
-      isCut: pendingFeat3d.kind === 'extrudeCut',
+      isCut: pendingFeat3d.kind === 'extrudeCut' || pendingFeat3d.kind === 'threadedHole',
     };
   }, [pendingFeat3d, doc.entities, selectedIds, selectedFace3d]);
 
@@ -1294,15 +1342,23 @@ export const App: React.FC = () => {
             });
             return;
           }
-          if (kind === 'extrudeBoss' || kind === 'extrudeCut') {
+          if (kind === 'extrudeBoss' || kind === 'extrudeCut' || kind === 'threadedHole') {
             setWorkspaceMode('3d');
+          }
+          if (kind === 'threadedHole') {
+            const hasPts = doc.entities.some((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc');
+            if (!hasPts) {
+              setActiveTool('point');
+              showToast('请在 3D 面上点击放置螺纹孔定位点（可用智能尺寸约束孔位到边线距离）');
+            }
           }
           setPendingFeat3d({
             kind,
-            depth: '20',
+            depth: kind === 'threadedHole' ? '15' : '20',
             radius: '2',
-            direction: kind === 'extrudeCut' ? 'reverse' : 'forward',
-            throughAll: false,
+            direction: kind === 'extrudeCut' || kind === 'threadedHole' ? 'reverse' : 'forward',
+            throughAll: kind === 'threadedHole',
+            threadSpec: 'M6',
           });
         }}
         onGenerate3Views={handleGenerate3Views}
@@ -1501,6 +1557,7 @@ export const App: React.FC = () => {
           {workspaceMode === '3d' ? (
             <Viewport3D
               mesh={mesh3d}
+              features3d={currentTab.features3d}
               loading={loading3d}
               warnings={warnings3d}
               activeTool={activeTool}
@@ -1745,11 +1802,13 @@ export const App: React.FC = () => {
                 ? '拉伸凸台 — 预览与参数'
                 : pendingFeat3d.kind === 'extrudeCut'
                   ? '拉伸切除 — 预览与参数'
-                  : pendingFeat3d.kind === 'shell3d'
-                    ? '3D 抽壳 — 设置壁厚'
-                    : pendingFeat3d.kind === 'fillet3d'
-                      ? '3D 倒圆角 — 设置半径'
-                      : '3D 倒斜角 — 设置距离'}
+                  : pendingFeat3d.kind === 'threadedHole'
+                    ? '螺纹孔向导 (GB/ISO 公制螺纹)'
+                    : pendingFeat3d.kind === 'shell3d'
+                      ? '3D 抽壳 — 设置壁厚'
+                      : pendingFeat3d.kind === 'fillet3d'
+                        ? '3D 倒圆角 — 设置半径'
+                        : '3D 倒斜角 — 设置距离'}
             </div>
             <button className="icon-btn" onClick={() => setPendingFeat3d(null)}>✕</button>
           </div>
@@ -1835,6 +1894,62 @@ export const App: React.FC = () => {
               </>
             )}
 
+            {pendingFeat3d.kind === 'threadedHole' && (() => {
+              const curSpec =
+                METRIC_THREAD_SPECS.find((s) => s.name === pendingFeat3d.threadSpec) || METRIC_THREAD_SPECS[5];
+              const holeCount = (selectedIds.size > 0
+                ? doc.entities.filter((e) => selectedIds.has(e.id))
+                : doc.entities
+              ).filter((e) => e.type === 'point' || e.type === 'circle' || e.type === 'arc').length;
+              return (
+                <>
+                  <label className="pm-row">
+                    <span>螺纹规格</span>
+                    <select
+                      value={curSpec.name}
+                      onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, threadSpec: e.target.value })}
+                    >
+                      {METRIC_THREAD_SPECS.map((s) => (
+                        <option key={s.name} value={s.name}>
+                          {s.name} × {s.pitch} (底孔 Ø{s.tapDrillDia})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="pm-hint" style={{ color: '#fbbf24' }}>
+                    公称直径 Ø{curSpec.nominalDia} mm · 螺距 {curSpec.pitch} mm · 攻丝底孔 Ø{curSpec.tapDrillDia} mm
+                  </div>
+                  <label className="pm-check">
+                    <input
+                      type="checkbox"
+                      checked={pendingFeat3d.throughAll}
+                      onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, throughAll: e.target.checked })}
+                    />
+                    <span>完全贯穿螺纹孔</span>
+                  </label>
+                  {!pendingFeat3d.throughAll && (
+                    <label className="pm-row">
+                      <span>螺纹深度 (mm)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={2}
+                        value={pendingFeat3d.depth}
+                        onChange={(e) => setPendingFeat3d({ ...pendingFeat3d, depth: e.target.value })}
+                      />
+                    </label>
+                  )}
+                  <div className="pm-hint">
+                    {holeCount > 0 ? (
+                      <>已识别 <b style={{ color: '#4ade80' }}>{holeCount} 个</b> 孔位（支持继续点击 3D 面加点，或用智能尺寸约束孔位）</>
+                    ) : (
+                      <span style={{ color: '#f87171' }}>请直接在 3D 实体面上点击放置孔位点（已自动开启打点工具）</span>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+
             {(pendingFeat3d.kind === 'fillet3d' || pendingFeat3d.kind === 'chamfer3d' || pendingFeat3d.kind === 'shell3d') && (
               <label className="pm-row">
                 <span>
@@ -1896,6 +2011,7 @@ export const App: React.FC = () => {
                     throughAll: pendingFeat3d.throughAll,
                     reverseDir: isRev,
                     radius: r,
+                    threadSpec: pendingFeat3d.threadSpec,
                   });
                   setPendingFeat3d(null);
                 }}

@@ -2,11 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Crosshair, PenTool } from 'lucide-react';
-import { MeshPayload, SketchPlane } from '../core/cad3d';
+import { Feature3D, METRIC_THREAD_SPECS, MeshPayload, SketchPlane } from '../core/cad3d';
 import { CadEntity, CircleEntity, Constraint, DimensionEntity, LineEntity, PointRef, ToolId, Vec2, genId } from '../core/types';
 import { createRectangleBundle } from '../core/sketchHelpers';
 import { findClosedContours } from '../core/contours';
-import { arcPoint, dist, distToEntity, distToSegment, resolvePointRef, sampleSplinePoints } from '../core/math';
+import { arcPoint, computeAngleDimSector, dist, distToEntity, distToSegment, resolvePointRef, sampleSplinePoints } from '../core/math';
 
 export interface PreviewExtrude3D {
   face: SelectedFace3D;
@@ -26,6 +26,7 @@ export interface SelectedFace3D {
 
 interface Viewport3DProps {
   mesh: MeshPayload | null;
+  features3d?: Feature3D[];
   loading: boolean;
   warnings: string[];
   activeTool: ToolId;
@@ -155,16 +156,16 @@ function buildCoplanarHighlightGeometry(
   return geo;
 }
 
-function buildEntity3DLinePoints(e: CadEntity, face: SelectedFace3D): THREE.Vector3[] {
+function buildEntity3DLinePoints(e: CadEntity, face: SelectedFace3D, zOffset = 0.08): THREE.Vector3[] {
   if (e.type === 'line') {
-    return [localTo3D(e.x1, e.y1, face), localTo3D(e.x2, e.y2, face)];
+    return [localTo3D(e.x1, e.y1, face, zOffset), localTo3D(e.x2, e.y2, face, zOffset)];
   }
   if (e.type === 'circle') {
     const pts: THREE.Vector3[] = [];
     const segs = 48;
     for (let i = 0; i <= segs; i++) {
       const a = (i / segs) * Math.PI * 2;
-      pts.push(localTo3D(e.cx + e.r * Math.cos(a), e.cy + e.r * Math.sin(a), face));
+      pts.push(localTo3D(e.cx + e.r * Math.cos(a), e.cy + e.r * Math.sin(a), face, zOffset));
     }
     return pts;
   }
@@ -175,14 +176,34 @@ function buildEntity3DLinePoints(e: CadEntity, face: SelectedFace3D): THREE.Vect
     if (sweep <= 0) sweep += Math.PI * 2;
     for (let i = 0; i <= segs; i++) {
       const p = arcPoint(e, e.startAngle + (sweep * i) / segs);
-      pts.push(localTo3D(p.x, p.y, face));
+      pts.push(localTo3D(p.x, p.y, face, zOffset));
     }
     return pts;
   }
   if (e.type === 'spline') {
-    return sampleSplinePoints(e, 10).map((p) => localTo3D(p.x, p.y, face));
+    return sampleSplinePoints(e, 10).map((p) => localTo3D(p.x, p.y, face, zOffset));
+  }
+  if (e.type === 'point') {
+    const s = 2.2;
+    return [
+      localTo3D(e.x - s, e.y, face, zOffset),
+      localTo3D(e.x + s, e.y, face, zOffset),
+      localTo3D(e.x, e.y, face, zOffset),
+      localTo3D(e.x, e.y - s, face, zOffset),
+      localTo3D(e.x, e.y + s, face, zOffset),
+    ];
   }
   return [];
+}
+
+function buildMarker3D(pt: Vec2, face: SelectedFace3D, radius: number, color: number, zOffset = 0.28): THREE.Line {
+  const pts: THREE.Vector3[] = [];
+  const segs = 16;
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    pts.push(localTo3D(pt.x + radius * Math.cos(a), pt.y + radius * Math.sin(a), face, zOffset));
+  }
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color }));
 }
 
 function extractCoplanarSolidEdges(mesh: MeshPayload | null, face: SelectedFace3D): LineEntity[] {
@@ -283,6 +304,7 @@ function collectConnectedLoopIds(seedId: string, entities: CadEntity[]): string[
 
 export const Viewport3D: React.FC<Viewport3DProps> = ({
   mesh,
+  features3d = [],
   loading,
   warnings,
   activeTool,
@@ -305,6 +327,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const solidGroupRef = useRef<THREE.Group | null>(null);
   const solidMeshRef = useRef<THREE.Mesh | null>(null);
   const sketchGroupRef = useRef<THREE.Group | null>(null);
+  const highlightGroupRef = useRef<THREE.Group | null>(null);
+  const cosmeticThreadGroupRef = useRef<THREE.Group | null>(null);
   const previewGroupRef = useRef<THREE.Group | null>(null);
   const extrudePreviewGroupRef = useRef<THREE.Group | null>(null);
   const faceGridGroupRef = useRef<THREE.Group | null>(null);
@@ -318,7 +342,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const [cursorLocal, setCursorLocal] = useState<Vec2 | null>(null);
   const [liveReadout, setLiveReadout] = useState<string>('');
   const [dimBadges, setDimBadges] = useState<Array<{ dim: DimensionEntity; sx: number; sy: number; text: string }>>([]);
+  const [threadBadges, setThreadBadges] = useState<Array<{ key: string; sx: number; sy: number; text: string }>>([]);
   const [dimFirstPick, setDimFirstPick] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity; pickPt: Vec2 } | null>(null);
+  const [hoverTarget, setHoverTarget] = useState<{ kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null>(null);
 
   const solidRefEdges = React.useMemo(
     () => extractCoplanarSolidEdges(mesh, selectedFace),
@@ -334,6 +360,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   selectedFacesRef.current = selectedFaces;
   const sketchEntitiesRef = useRef(sketchEntities);
   sketchEntitiesRef.current = sketchEntities;
+  const features3dRef = useRef(features3d);
+  features3dRef.current = features3d;
   const solidRefEdgesRef = useRef(solidRefEdges);
   solidRefEdgesRef.current = solidRefEdges;
   const dimFirstPickRef = useRef(dimFirstPick);
@@ -454,6 +482,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(sketchGroup);
     sketchGroupRef.current = sketchGroup;
 
+    const highlightGroup = new THREE.Group();
+    scene.add(highlightGroup);
+    highlightGroupRef.current = highlightGroup;
+
+    const cosmeticThreadGroup = new THREE.Group();
+    scene.add(cosmeticThreadGroup);
+    cosmeticThreadGroupRef.current = cosmeticThreadGroup;
+
     const previewGroup = new THREE.Group();
     scene.add(previewGroup);
     previewGroupRef.current = previewGroup;
@@ -525,31 +561,67 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       return { classified, normal, point: hit.point };
     };
 
+    const findHoveredTarget = (pt: Vec2): { kind: 'sketch' | 'solidEdge'; entity: CadEntity } | null => {
+      const camDist = camera.position.distanceTo(controls.target);
+      const pickTol = Math.max(4.5, camDist * 0.028);
+      let bestSketch: { ent: CadEntity; d: number } | null = null;
+      for (const ent of sketchEntitiesRef.current) {
+        if (ent.type === 'dimension' || ent.type === 'text') continue;
+        const r = distToEntity(pt, ent);
+        if (r.distance < pickTol && (!bestSketch || r.distance < bestSketch.d)) {
+          bestSketch = { ent, d: r.distance };
+        }
+      }
+      let bestSolidEdge: { ent: LineEntity; d: number } | null = null;
+      for (const edge of solidRefEdgesRef.current) {
+        const r = distToSegment(pt, edge);
+        if (r.distance < pickTol && (!bestSolidEdge || r.distance < bestSolidEdge.d)) {
+          bestSolidEdge = { ent: edge, d: r.distance };
+        }
+      }
+      if (bestSketch && (!bestSolidEdge || bestSketch.d <= bestSolidEdge.d)) {
+        return { kind: 'sketch', entity: bestSketch.ent };
+      }
+      if (bestSolidEdge) {
+        return { kind: 'solidEdge', entity: bestSolidEdge.ent };
+      }
+      return null;
+    };
+
     const onPointerMove = (e: PointerEvent) => {
       const tool = activeToolRef.current;
+      const ptOnFace = rayToActiveFace(e.clientX, e.clientY);
+
       if (SKETCH_TOOLS_3D.has(tool)) {
         renderer.domElement.style.cursor = 'crosshair';
-        const pt = rayToActiveFace(e.clientX, e.clientY);
-        if (pt) {
-          setCursorLocal(pt);
+        if (ptOnFace) {
+          setCursorLocal(ptOnFace);
+          setHoverTarget(findHoveredTarget(ptOnFace));
           const st = drawStartRef.current;
           if (st) {
-            if (tool === 'circle') setLiveReadout(`R=${dist(st, pt).toFixed(2)} mm`);
+            if (tool === 'circle') setLiveReadout(`R=${dist(st, ptOnFace).toFixed(2)} mm`);
             else if (tool === 'rect' || tool === 'centerRect') {
-              const w = Math.abs(pt.x - st.x) * (tool === 'centerRect' ? 2 : 1);
-              const h = Math.abs(pt.y - st.y) * (tool === 'centerRect' ? 2 : 1);
+              const w = Math.abs(ptOnFace.x - st.x) * (tool === 'centerRect' ? 2 : 1);
+              const h = Math.abs(ptOnFace.y - st.y) * (tool === 'centerRect' ? 2 : 1);
               setLiveReadout(`${w.toFixed(1)} × ${h.toFixed(1)} mm`);
             } else {
-              setLiveReadout(`L=${dist(st, pt).toFixed(2)} mm`);
+              setLiveReadout(`L=${dist(st, ptOnFace).toFixed(2)} mm`);
             }
           } else {
-            setLiveReadout(`(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`);
+            setLiveReadout(`(${ptOnFace.x.toFixed(1)}, ${ptOnFace.y.toFixed(1)})`);
           }
         }
         return;
       }
 
-      // Select / Orbit mode: highlight hovered 3D solid planar face
+      // Select / Orbit mode: also highlight hovered sketch entity / solid edge on active face!
+      if (ptOnFace) {
+        setHoverTarget(findHoveredTarget(ptOnFace));
+      } else {
+        setHoverTarget(null);
+      }
+
+      // Highlight hovered 3D solid planar face
       const res = castSolidFace(e.clientX, e.clientY);
       const hm = hoverHighlightRef.current;
       if (!hm || !solidMeshRef.current) return;
@@ -743,6 +815,54 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               refLine = linePick.entity;
             }
 
+            // Line <-> Line: if non-parallel, create ANGLE constraint; if parallel, create distance constraint!
+            if (otherPick.entity.type === 'line') {
+              let lineB: LineEntity = otherPick.entity;
+              if (otherPick.kind === 'solidEdge') {
+                const resB = findOrCreateRefLine(otherPick.entity);
+                lineB = resB.line;
+                if (resB.isNew) addedEnts.push(lineB);
+              }
+              const dxA = refLine.x2 - refLine.x1;
+              const dyA = refLine.y2 - refLine.y1;
+              const dxB = lineB.x2 - lineB.x1;
+              const dyB = lineB.y2 - lineB.y1;
+              const lA = Math.max(1e-6, Math.hypot(dxA, dyA));
+              const lB = Math.max(1e-6, Math.hypot(dxB, dyB));
+              const crossNorm = Math.abs((dxA * dyB - dyA * dxB) / (lA * lB));
+
+              if (crossNorm > 0.03) {
+                const sector = computeAngleDimSector(refLine, lineB, pt);
+                if (sector) {
+                  const dimId = genId('dim');
+                  const dim: DimensionEntity = {
+                    id: dimId,
+                    type: 'dimension',
+                    layer: '尺寸标注',
+                    dimKind: 'angle',
+                    entityIds: [refLine.id, lineB.id],
+                    value: sector.sweepDeg,
+                    driving: true,
+                    offsetX: pt.x,
+                    offsetY: pt.y,
+                  };
+                  const con: Constraint = {
+                    id: genId('c'),
+                    type: 'angle',
+                    entityIds: [refLine.id, lineB.id],
+                    value: sector.sweepDeg,
+                    angleSign: sector.angleSign,
+                    dimensionId: dimId,
+                  };
+                  addedEnts.push(dim);
+                  callbacksRef.current.onAddSketchBundle(addedEnts, [con], `已添加两线角度约束 (${sector.sweepDeg.toFixed(1)}°)`);
+                  callbacksRef.current.onEditDimension(dim, sp);
+                  setDimFirstPick(null);
+                  return;
+                }
+              }
+            }
+
             const isVertEdge = Math.abs(refLine.x2 - refLine.x1) < Math.abs(refLine.y2 - refLine.y1);
             const dimKind = isVertEdge ? 'horizontal' : 'vertical';
             const conType = isVertEdge ? 'distanceX' : 'distanceY';
@@ -856,6 +976,44 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               dimensionId: dimId,
             };
             callbacksRef.current.onAddSketchBundle([dim], [con], '已添加两圆心定位尺寸');
+            callbacksRef.current.onEditDimension(dim, sp);
+          } else if (
+            (pickA.entity.type === 'point' || pickA.entity.type === 'circle' || pickA.entity.type === 'arc') &&
+            (pickB.entity.type === 'point' || pickB.entity.type === 'circle' || pickB.entity.type === 'arc')
+          ) {
+            // Point <-> Point or Point <-> Circle/Arc center distance!
+            const pA = pickA.entity.type === 'point' ? { x: pickA.entity.x, y: pickA.entity.y } : { x: pickA.entity.cx, y: pickA.entity.cy };
+            const pB = pickB.entity.type === 'point' ? { x: pickB.entity.x, y: pickB.entity.y } : { x: pickB.entity.cx, y: pickB.entity.cy };
+            const refA: PointRef = { entityId: pickA.entity.id, kind: pickA.entity.type === 'point' ? 'point' : 'center' };
+            const refB: PointRef = { entityId: pickB.entity.id, kind: pickB.entity.type === 'point' ? 'point' : 'center' };
+            const dx = Math.abs(pB.x - pA.x);
+            const dy = Math.abs(pB.y - pA.y);
+            const isHoriz = dx >= dy;
+            const dimKind = isHoriz ? 'horizontal' : 'vertical';
+            const conType = isHoriz ? 'distanceX' : 'distanceY';
+            const val = isHoriz ? dx : dy;
+            const dimId = genId('dim');
+            const dim: DimensionEntity = {
+              id: dimId,
+              type: 'dimension',
+              layer: '尺寸标注',
+              dimKind,
+              entityIds: [pickA.entity.id, pickB.entity.id],
+              pointRefs: [refA, refB],
+              value: val,
+              driving: true,
+              offsetX: (pA.x + pB.x) * 0.5,
+              offsetY: (pA.y + pB.y) * 0.5,
+            };
+            const con: Constraint = {
+              id: genId('c'),
+              type: conType,
+              entityIds: [pickA.entity.id, pickB.entity.id],
+              pointRefs: [refA, refB],
+              value: val,
+              dimensionId: dimId,
+            };
+            callbacksRef.current.onAddSketchBundle([dim], [con], '已添加点与点定位尺寸');
             callbacksRef.current.onEditDimension(dim, sp);
           }
           setDimFirstPick(null);
@@ -1009,6 +1167,33 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             return { dim, sx, sy, text };
           });
           setDimBadges(nextBadges);
+
+          // Project Threaded Hole callout badges (e.g. "M6×1.0 贯穿")
+          const tBadges: Array<{ key: string; sx: number; sy: number; text: string }> = [];
+          for (const feat of features3dRef.current) {
+            if (feat.suppressed || feat.kind !== 'threadedHole') continue;
+            const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5];
+            const pts = feat.holePoints || [];
+            const fFace: SelectedFace3D = {
+              plane: feat.plane,
+              planeOffset: feat.planeOffset,
+              outwardMatchesPositiveDir: !feat.reverseDir,
+              label: feat.name,
+            };
+            const labelText = `${spec.name}×${spec.pitch}${feat.throughAll ? ' 贯穿' : ` 深${feat.depth}`}`;
+            pts.forEach((hp, idx) => {
+              const p3 = localTo3D(hp.x + spec.nominalDia * 0.65, hp.y + spec.nominalDia * 0.65, fFace, 0.25);
+              p3.project(camera);
+              if (p3.z > 1) return;
+              tBadges.push({
+                key: `${feat.id}_${idx}`,
+                sx: (p3.x * 0.5 + 0.5) * w,
+                sy: (-p3.y * 0.5 + 0.5) * h,
+                text: labelText,
+              });
+            });
+          }
+          setThreadBadges(tBadges);
         }
       }
     };
@@ -1137,6 +1322,90 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       sg.add(new THREE.Line(geo, mat));
     }
   }, [sketchEntities, selectedIds, selectedFace]);
+
+  // Render universal 3D highlights for ALL hovered, first-picked, and selected edges/lines/circles/points!
+  useEffect(() => {
+    const hg = highlightGroupRef.current;
+    if (!hg) return;
+    while (hg.children.length > 0) {
+      const ch = hg.children.pop()!;
+      if (ch instanceof THREE.Line) {
+        ch.geometry.dispose();
+        (ch.material as THREE.Material).dispose();
+      }
+    }
+
+    const addHighlightEntity = (ent: CadEntity, color: number, zOff: number) => {
+      const pts = buildEntity3DLinePoints(ent, selectedFace, zOff);
+      if (pts.length >= 2) {
+        hg.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color })));
+      }
+      // Also show key control points (endpoints / center / point marker) so user clearly sees what is highlighted
+      if (ent.type === 'line') {
+        hg.add(buildMarker3D({ x: ent.x1, y: ent.y1 }, selectedFace, 1.1, color, zOff + 0.02));
+        hg.add(buildMarker3D({ x: ent.x2, y: ent.y2 }, selectedFace, 1.1, color, zOff + 0.02));
+      } else if (ent.type === 'circle' || ent.type === 'arc') {
+        hg.add(buildMarker3D({ x: ent.cx, y: ent.cy }, selectedFace, 1.1, color, zOff + 0.02));
+      } else if (ent.type === 'point') {
+        hg.add(buildMarker3D({ x: ent.x, y: ent.y }, selectedFace, 1.8, color, zOff + 0.02));
+      }
+    };
+
+    // 1. Selected sketch entities -> Bright Cyan
+    for (const ent of sketchEntities) {
+      if (selectedIds.has(ent.id)) {
+        addHighlightEntity(ent, 0x00e5ff, 0.22);
+      }
+    }
+    // 2. Smart Dimension first picked target -> Vivid Orange
+    if (dimFirstPick) {
+      addHighlightEntity(dimFirstPick.entity, 0xfb923c, 0.26);
+    }
+    // 3. Hovered target (3D solid edge / line / circle / arc / point) -> Bright Gold Yellow
+    if (hoverTarget) {
+      addHighlightEntity(hoverTarget.entity, 0xfde047, 0.30);
+    }
+  }, [hoverTarget, dimFirstPick, selectedIds, sketchEntities, selectedFace]);
+
+  // Render SOLIDWORKS-style 3/4 Cosmetic Thread Rings (amber 270-deg nominal circle) on all threadedHole features!
+  useEffect(() => {
+    const tg = cosmeticThreadGroupRef.current;
+    if (!tg) return;
+    while (tg.children.length > 0) {
+      const ch = tg.children.pop()!;
+      if (ch instanceof THREE.Line) {
+        ch.geometry.dispose();
+        (ch.material as THREE.Material).dispose();
+      }
+    }
+    for (const feat of features3d) {
+      if (feat.suppressed || feat.kind !== 'threadedHole') continue;
+      const spec = METRIC_THREAD_SPECS.find((s) => s.name === feat.threadSpec) || METRIC_THREAD_SPECS[5];
+      const nomR = (feat.nominalDia || spec.nominalDia) * 0.5;
+      const pts = feat.holePoints || [];
+      const fFace: SelectedFace3D = {
+        plane: feat.plane,
+        planeOffset: feat.planeOffset,
+        outwardMatchesPositiveDir: !feat.reverseDir,
+        label: feat.name,
+      };
+      for (const hp of pts) {
+        const ringPts: THREE.Vector3[] = [];
+        const segs = 36;
+        // 270-degree (3/4) standard GB/ISO cosmetic thread arc
+        for (let i = 0; i <= segs; i++) {
+          const a = Math.PI * 0.25 + (i / segs) * Math.PI * 1.5;
+          ringPts.push(localTo3D(hp.x + nomR * Math.cos(a), hp.y + nomR * Math.sin(a), fFace, 0.16));
+        }
+        tg.add(
+          new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(ringPts),
+            new THREE.LineBasicMaterial({ color: 0xfbbf24 })
+          )
+        );
+      }
+    }
+  }, [features3d]);
 
   // Render live 3D rubber-band sketch preview on the active face!
   useEffect(() => {
@@ -1393,6 +1662,24 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         >
           {b.text}
         </button>
+      ))}
+
+      {/* Projected 3D Threaded Hole Spec Badges */}
+      {threadBadges.map((tb) => (
+        <div
+          key={tb.key}
+          className="dim3d-badge"
+          style={{
+            left: tb.sx,
+            top: tb.sy,
+            background: 'rgba(120, 53, 15, 0.88)',
+            borderColor: '#fbbf24',
+            color: '#fef3c7',
+            pointerEvents: 'none',
+          }}
+        >
+          {tb.text}
+        </div>
       ))}
 
       <div ref={hostRef} className="viewport3d-canvas" />

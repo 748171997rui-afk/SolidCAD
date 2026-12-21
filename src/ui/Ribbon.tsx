@@ -46,7 +46,7 @@ interface RibbonProps {
   onChangeMode: (m: '2d' | '3d') => void;
   featureCount3d: number;
   hasSolid3d: boolean;
-  onQuick3DAction: (kind: 'extrudeBoss' | 'extrudeCut' | 'revolveBoss' | 'fillet3d' | 'chamfer3d' | 'shell3d') => void;
+  onQuick3DAction: (kind: 'extrudeBoss' | 'extrudeCut' | 'revolveBoss' | 'fillet3d' | 'chamfer3d' | 'shell3d' | 'threadedHole') => void;
   onGenerate3Views: () => void;
   onExportStep: () => void;
   onExportStl: () => void;
@@ -346,6 +346,10 @@ export const Ribbon: React.FC<RibbonProps> = ({
               <span className="tbtn-icon"><Box size={15} /></span>
               <span className="tbtn-label">3D 抽壳</span>
             </button>
+            <button className="tbtn tbtn-3d-cut" disabled={!hasSolid3d} onClick={() => onQuick3DAction('threadedHole')} title="SOLIDWORKS 异型孔向导：选择 M2~M24 公制螺纹规格打螺纹孔">
+              <span className="tbtn-icon"><Circle size={15} /></span>
+              <span className="tbtn-label">螺纹孔 (M)</span>
+            </button>
             <button className="tbtn" disabled={!hasSolid3d} onClick={onGenerate3Views} title="一键投影生成国标 2D 三视图（含隐藏虚线）">
               <span className="tbtn-icon"><Grid2x2 size={15} /></span>
               <span className="tbtn-label">生成三视图</span>
@@ -385,6 +389,10 @@ export const Ribbon: React.FC<RibbonProps> = ({
             <button className={`tbtn ${activeTool === 'circle' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('circle')} title="直接在当前 3D 实体面上画圆">
               <span className="tbtn-icon"><Circle size={15} /></span>
               <span className="tbtn-label">面上画圆</span>
+            </button>
+            <button className={`tbtn ${activeTool === 'point' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('point')} title="直接在当前 3D 面上放置定位点（可用于螺纹孔定位并标注智能尺寸）">
+              <span className="tbtn-icon"><Crosshair size={15} /></span>
+              <span className="tbtn-label">面上打点</span>
             </button>
             <button className={`tbtn ${activeTool === 'centerline' ? 'tbtn-active' : ''}`} onClick={() => onSelectTool('centerline')} title="在当前 3D 面上画旋转中心线">
               <span className="tbtn-icon"><Slash size={15} /></span>
