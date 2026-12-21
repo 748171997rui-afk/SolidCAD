@@ -1,12 +1,170 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, FilePath};
+
+const MAX_LOG_BYTES: usize = 2 * 1024 * 1024; // 2 MB strict upper limit
+const TRIM_TARGET_BYTES: usize = 1536 * 1024; // Keep newest ~1.5 MB when trimming old logs
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(windows)]
+#[repr(C)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+}
+
+fn format_local_timestamp() -> String {
+    #[cfg(windows)]
+    {
+        let mut st = SystemTimeWin {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second, st.w_milliseconds
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("{}", ms)
+    }
+}
+
+fn get_log_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("SolidCAD.log");
+        }
+    }
+    PathBuf::from("SolidCAD.log")
+}
+
+fn append_lines_to_path(log_path: &Path, lines: &[String], max_bytes: usize, trim_target: usize) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut incoming = String::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if !trimmed.is_empty() {
+            incoming.push_str(trimmed);
+            incoming.push('\n');
+        }
+    }
+    if incoming.is_empty() {
+        return Ok(());
+    }
+
+    // Ensure single batch itself never exceeds max_bytes
+    let incoming_bytes: &[u8] = if incoming.len() > max_bytes {
+        let start = incoming.len() - max_bytes;
+        let slice = &incoming.as_bytes()[start..];
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            &slice[nl + 1..]
+        } else {
+            slice
+        }
+    } else {
+        incoming.as_bytes()
+    };
+
+    let existing_len = fs::metadata(log_path).map(|m| m.len() as usize).unwrap_or(0);
+
+    if existing_len + incoming_bytes.len() <= max_bytes {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(incoming_bytes).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    // File would exceed 2MB: trim oldest lines from the front and keep the newest tail
+    let existing = fs::read(log_path).unwrap_or_default();
+    let notice = format!(
+        "[{}] [SYSTEM] [LOG] 日志达到 {}KB 上限，已自动清理前面旧日志\n",
+        format_local_timestamp(),
+        max_bytes / 1024
+    );
+    let notice_bytes = notice.as_bytes();
+    let max_keep = trim_target
+        .min(max_bytes.saturating_sub(incoming_bytes.len() + notice_bytes.len()));
+
+    let tail: &[u8] = if max_keep == 0 || existing.is_empty() {
+        &[]
+    } else if existing.len() <= max_keep {
+        &existing
+    } else {
+        let raw_start = existing.len() - max_keep;
+        // Advance to next newline so we never cut a UTF-8 char or log line in half
+        if let Some(nl) = existing[raw_start..].iter().position(|&b| b == b'\n') {
+            &existing[raw_start + nl + 1..]
+        } else {
+            &[]
+        }
+    };
+
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(notice_bytes).map_err(|e| e.to_string())?;
+    f.write_all(tail).map_err(|e| e.to_string())?;
+    f.write_all(incoming_bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn append_log_lines(lines: &[String]) {
+    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok();
+    let primary = get_log_path();
+    if append_lines_to_path(&primary, lines, MAX_LOG_BYTES, TRIM_TARGET_BYTES).is_err() {
+        // Fallback to current working directory if exe dir is read-only
+        let _ = append_lines_to_path(Path::new("SolidCAD.log"), lines, MAX_LOG_BYTES, TRIM_TARGET_BYTES);
+    }
+}
+
+fn write_backend_log(level: &str, category: &str, msg: &str) {
+    let line = format!("[{}] [{}] [{}] {}", format_local_timestamp(), level, category, msg);
+    append_log_lines(&[line]);
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,15 +347,29 @@ fn load_cad_path(path_buf: &Path) -> Result<DxfFilePayload, String> {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("dwg"))
         .unwrap_or(false);
-    let content = if is_dwg {
-        convert_dwg_to_dxf_text(path_buf)?
+    write_backend_log("INFO", "FILE", &format!("读取文件: {} (DWG={})", path_buf.display(), is_dwg));
+    let res = if is_dwg {
+        convert_dwg_to_dxf_text(path_buf)
     } else {
-        read_text_lossy(path_buf)?
+        read_text_lossy(path_buf)
     };
-    Ok(DxfFilePayload {
-        file_path: path_buf.to_string_lossy().into_owned(),
-        content,
-    })
+    match res {
+        Ok(content) => {
+            write_backend_log(
+                "INFO",
+                "FILE",
+                &format!("读取成功: {} ({} bytes)", path_buf.display(), content.len()),
+            );
+            Ok(DxfFilePayload {
+                file_path: path_buf.to_string_lossy().into_owned(),
+                content,
+            })
+        }
+        Err(err) => {
+            write_backend_log("ERROR", "FILE", &format!("读取失败: {} -> {}", path_buf.display(), err));
+            Err(err)
+        }
+    }
 }
 
 fn save_cad_path(target: &Path, dxf_content: &str) -> Result<SaveResult, String> {
@@ -206,14 +378,28 @@ fn save_cad_path(target: &Path, dxf_content: &str) -> Result<SaveResult, String>
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("dwg"))
         .unwrap_or(false);
-    if is_dwg {
-        convert_dxf_text_to_dwg(dxf_content, target)?;
+    write_backend_log(
+        "INFO",
+        "FILE",
+        &format!("保存文件: {} ({} bytes, DWG={})", target.display(), dxf_content.len(), is_dwg),
+    );
+    let res = if is_dwg {
+        convert_dxf_text_to_dwg(dxf_content, target)
     } else {
-        fs::write(target, dxf_content.as_bytes()).map_err(|e| e.to_string())?;
+        fs::write(target, dxf_content.as_bytes()).map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => {
+            write_backend_log("INFO", "FILE", &format!("保存成功: {}", target.display()));
+            Ok(SaveResult {
+                file_path: target.to_string_lossy().into_owned(),
+            })
+        }
+        Err(err) => {
+            write_backend_log("ERROR", "FILE", &format!("保存失败: {} -> {}", target.display(), err));
+            Err(err)
+        }
     }
-    Ok(SaveResult {
-        file_path: target.to_string_lossy().into_owned(),
-    })
 }
 
 #[tauri::command]
@@ -316,10 +502,29 @@ async fn save_binary_file(
         FilePath::Path(p) => p,
         FilePath::Url(u) => u.to_file_path().map_err(|_| "无法解析保存路径".to_string())?,
     };
-    fs::write(&target, &data).map_err(|e| e.to_string())?;
+    fs::write(&target, &data).map_err(|e| {
+        write_backend_log("ERROR", "EXPORT", &format!("导出失败: {} -> {}", target.display(), e));
+        e.to_string()
+    })?;
+    write_backend_log(
+        "INFO",
+        "EXPORT",
+        &format!("导出成功 ({}): {} ({} bytes)", filter_name, target.display(), data.len()),
+    );
     Ok(Some(SaveResult {
         file_path: target.to_string_lossy().into_owned(),
     }))
+}
+
+#[tauri::command]
+fn append_logs(entries: Vec<String>) -> Result<(), String> {
+    append_log_lines(&entries);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_log_file_path() -> String {
+    get_log_path().to_string_lossy().into_owned()
 }
 
 #[tauri::command]
@@ -353,14 +558,30 @@ fn get_startup_dxf() -> Option<DxfFilePayload> {
 }
 
 fn main() {
+    let exe_str = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    write_backend_log(
+        "INFO",
+        "APP",
+        &format!(
+            "=== SolidCAD 启动 === exe={} | log={} | max=2MB | args={:?}",
+            exe_str,
+            get_log_path().display(),
+            args
+        ),
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 let strs: Vec<String> = paths
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
+                write_backend_log("INFO", "DRAGDROP", &format!("拖入文件: {:?}", strs));
                 if let Ok(json) = serde_json::to_string(&strs) {
                     if let Some(wv) = window.get_webview_window("main") {
                         let _ = wv.eval(&format!(
@@ -370,6 +591,13 @@ fn main() {
                     }
                 }
             }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                write_backend_log("INFO", "APP", "收到窗口关闭请求");
+            }
+            tauri::WindowEvent::Destroyed => {
+                write_backend_log("INFO", "APP", "=== SolidCAD 退出 ===");
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             open_dxf_file,
@@ -378,8 +606,40 @@ fn main() {
             save_binary_file,
             set_window_title,
             read_cad_file,
-            get_startup_dxf
+            get_startup_dxf,
+            append_logs,
+            get_log_file_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running SolidCAD");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_log_rolling_trim_strictly_under_limit() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "solidcad_log_test_{}.log",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+
+        let max_bytes = 2048;
+        let trim_target = 1536;
+        for i in 0..80 {
+            let line = format!("[2026-12-21 15:00:00.000] [INFO] [TEST] step {:03} - some cad operation payload text", i);
+            append_lines_to_path(&tmp_path, &[line], max_bytes, trim_target).unwrap();
+            let sz = fs::metadata(&tmp_path).unwrap().len() as usize;
+            assert!(sz <= max_bytes, "log size {} exceeded limit {}", sz, max_bytes);
+        }
+
+        let content = fs::read_to_string(&tmp_path).unwrap();
+        assert!(content.contains("step 079"), "newest log must be kept");
+        assert!(!content.contains("step 000"), "oldest log must be trimmed");
+        assert!(content.contains("已自动清理前面旧日志"), "trim notice must exist");
+
+        let _ = fs::remove_file(&tmp_path);
+    }
 }

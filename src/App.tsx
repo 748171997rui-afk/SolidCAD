@@ -48,6 +48,14 @@ import { PropertyManager } from './ui/PropertyManager';
 import { FeaturePanel3D } from './ui/FeaturePanel3D';
 import { StatusBar } from './ui/StatusBar';
 import { PrintModal } from './ui/PrintModal';
+import {
+  flushLogs,
+  installGlobalLogHooks,
+  logAction,
+  logError,
+  logWarn,
+  summarizeEntityDiff,
+} from './core/logger';
 
 declare global {
   interface Window {
@@ -231,9 +239,51 @@ export const App: React.FC = () => {
   const dragSnapshotRef = useRef<CadDocument | null>(null);
 
   const showToast = useCallback((msg: string) => {
+    logAction('TOAST', msg);
     setToast(msg);
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   }, []);
+
+  // Install global error / click / change / unload logging hooks once
+  useEffect(() => {
+    installGlobalLogHooks();
+  }, []);
+
+  // Track tool, workspace mode, and 3D face selection changes
+  const prevToolRef = useRef<ToolId>(activeTool);
+  useEffect(() => {
+    if (prevToolRef.current !== activeTool) {
+      logAction('TOOL', `切换工具: ${prevToolRef.current} -> ${activeTool}`);
+      prevToolRef.current = activeTool;
+    }
+  }, [activeTool]);
+
+  const prevModeRef = useRef(workspaceMode);
+  useEffect(() => {
+    if (prevModeRef.current !== workspaceMode) {
+      logAction('MODE', `切换工作区: ${prevModeRef.current} -> ${workspaceMode}`);
+      prevModeRef.current = workspaceMode;
+    }
+  }, [workspaceMode]);
+
+  const prevFaceLabelRef = useRef(selectedFace3d.label);
+  useEffect(() => {
+    if (prevFaceLabelRef.current !== selectedFace3d.label) {
+      logAction('FACE_3D', `切换草图基准面: ${selectedFace3d.label}`, {
+        plane: selectedFace3d.plane,
+        offset: Number(selectedFace3d.planeOffset.toFixed(3)),
+      });
+      prevFaceLabelRef.current = selectedFace3d.label;
+    }
+  }, [selectedFace3d]);
+
+  const prevMultiFaceCountRef = useRef(selectedFaces3d.length);
+  useEffect(() => {
+    if (prevMultiFaceCountRef.current !== selectedFaces3d.length) {
+      logAction('FACE_3D', `3D 多选面变更: ${selectedFaces3d.length} 个面`, selectedFaces3d.map((f) => f.label));
+      prevMultiFaceCountRef.current = selectedFaces3d.length;
+    }
+  }, [selectedFaces3d]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: DocTab) => DocTab) => {
@@ -276,17 +326,30 @@ export const App: React.FC = () => {
     }
     let cancelled = false;
     setLoading3d(true);
+    const t0 = performance.now();
+    logAction('CAD3D', `开始重建 3D 实体 (${currentTab.features3d.length} 个特征)`);
     rebuild3DModel(currentTab.features3d)
       .then((res) => {
         if (cancelled) return;
+        const ms = Math.round(performance.now() - t0);
         solid3dRef.current = res.solid;
         setMesh3d(res.mesh);
         setStats3d(res.stats || null);
         setWarnings3d(res.warnings);
+        logAction('CAD3D', `3D 实体重建完成 (${ms}ms)`, {
+          hasSolid: Boolean(res.solid),
+          warnings: res.warnings.length,
+          stats: res.stats ? `${res.stats.sizeX.toFixed(1)}x${res.stats.sizeY.toFixed(1)}x${res.stats.sizeZ.toFixed(1)}` : null,
+        });
+        if (res.warnings.length > 0) {
+          logWarn('CAD3D', `3D 重建警告: ${res.warnings.join('; ')}`);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
-        setWarnings3d([`3D 内核错误：${err instanceof Error ? err.message : String(err)}`]);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        logError('CAD3D', `3D 内核错误: ${errMsg}`);
+        setWarnings3d([`3D 内核错误：${errMsg}`]);
       })
       .finally(() => {
         if (!cancelled) setLoading3d(false);
@@ -345,6 +408,18 @@ export const App: React.FC = () => {
         targetFaces,
         suppressed: false,
       };
+      logAction('FEATURE_3D', `创建 3D 特征: ${newFeat.name}`, {
+        kind: opts.kind,
+        plane: opts.plane,
+        offset: Number(opts.planeOffset.toFixed(3)),
+        depth: opts.depth,
+        radius: opts.radius,
+        symmetric: opts.symmetric,
+        throughAll: opts.throughAll,
+        reverseDir: opts.reverseDir,
+        sourceEntities: sourceEntities.length,
+        targetFaces: targetFaces?.map((f) => f.label),
+      });
       updateActiveTab((t) => ({
         ...t,
         dirty: true,
@@ -521,13 +596,21 @@ export const App: React.FC = () => {
     (entities: CadEntity[], constraints: Constraint[], msg?: string) => {
       const pruned = pruneOrphans(entities, constraints);
       const solved = solveConstraints(pruned.entities, pruned.constraints);
-      updateActiveTab((t) => ({
-        ...t,
-        history: [...t.history.slice(-49), t.doc],
-        future: [],
-        dirty: true,
-        doc: { ...t.doc, entities: solved.entities, constraints: pruned.constraints },
-      }));
+      updateActiveTab((t) => {
+        const diffSummary = summarizeEntityDiff(t.doc.entities, solved.entities);
+        logAction(
+          'SKETCH',
+          `${msg || '文档变更'} | ${diffSummary} | 约束 ${pruned.constraints.length}` +
+            (solved.conflictingConstraintIds.length > 0 ? ` | 冲突 ${solved.conflictingConstraintIds.length}` : '')
+        );
+        return {
+          ...t,
+          history: [...t.history.slice(-49), t.doc],
+          future: [],
+          dirty: true,
+          doc: { ...t.doc, entities: solved.entities, constraints: pruned.constraints },
+        };
+      });
       if (msg) showToast(msg);
     },
     [updateActiveTab, showToast]
@@ -569,6 +652,7 @@ export const App: React.FC = () => {
     if (dragSnapshotRef.current) {
       const snapDoc = dragSnapshotRef.current;
       dragSnapshotRef.current = null;
+      logAction('SKETCH', '完成拖拽图元/标注位置');
       updateActiveTab((t) => ({
         ...t,
         history: [...t.history.slice(-49), snapDoc],
@@ -636,6 +720,7 @@ export const App: React.FC = () => {
         const ok = window.confirm(`图纸「${target.label}」尚未保存，确定放弃更改并关闭吗？`);
         if (!ok) return;
       }
+      logAction('TAB', `关闭标签页: ${target?.label ?? tabId}`);
       setTabs((prev) => {
         if (prev.length <= 1) {
           const fresh = makeNewTab();
@@ -1110,16 +1195,16 @@ export const App: React.FC = () => {
       }
       const ctrl = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
-      if (ctrl && key === 'z') { e.preventDefault(); handleUndo(); return; }
-      if (ctrl && key === 'y') { e.preventDefault(); handleRedo(); return; }
-      if (ctrl && key === 's') { e.preventDefault(); handleSave(); return; }
-      if (ctrl && key === 'o') { e.preventDefault(); handleOpen(); return; }
-      if (ctrl && key === 'n') { e.preventDefault(); handleNewTab(); return; }
-      if (ctrl && key === 'p') { e.preventDefault(); setShowPrintModal(true); return; }
-      if (ctrl && key === 'c') { e.preventDefault(); handleCopyClipboard(); return; }
-      if (ctrl && key === 'v') { e.preventDefault(); handlePasteClipboard(); return; }
-      if (ctrl && key === 'a') { e.preventDefault(); setSelectedIds(new Set(doc.entities.map((x) => x.id))); return; }
-      if (e.key === 'Delete') { handleDeleteSelected(); return; }
+      if (ctrl && key === 'z') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+Z 撤销'); handleUndo(); return; }
+      if (ctrl && key === 'y') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+Y 重做'); handleRedo(); return; }
+      if (ctrl && key === 's') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+S 保存'); handleSave(); flushLogs(); return; }
+      if (ctrl && key === 'o') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+O 打开'); handleOpen(); return; }
+      if (ctrl && key === 'n') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+N 新建'); handleNewTab(); return; }
+      if (ctrl && key === 'p') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+P 打印'); setShowPrintModal(true); return; }
+      if (ctrl && key === 'c') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+C 复制'); handleCopyClipboard(); return; }
+      if (ctrl && key === 'v') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+V 粘贴'); handlePasteClipboard(); return; }
+      if (ctrl && key === 'a') { e.preventDefault(); logAction('SHORTCUT', 'Ctrl+A 全选'); setSelectedIds(new Set(doc.entities.map((x) => x.id))); return; }
+      if (e.key === 'Delete') { logAction('SHORTCUT', 'Delete 删除选中'); handleDeleteSelected(); return; }
       if (ctrl || e.altKey || e.defaultPrevented) return;
 
       if (key === 'l') setActiveTool('line');
