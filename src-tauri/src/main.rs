@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Manager;
@@ -670,8 +671,13 @@ fn read_cad_file(file_path: String) -> Result<DxfFilePayload, String> {
     load_cad_path(&p)
 }
 
+static STARTUP_DXF_CONSUMED: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
 fn get_startup_dxf() -> Option<DxfFilePayload> {
+    if STARTUP_DXF_CONSUMED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
     for arg in std::env::args().skip(1) {
         let lower = arg.to_lowercase();
         if lower.ends_with(".dxf") || lower.ends_with(".dwg") || lower.ends_with(".solidcad") {

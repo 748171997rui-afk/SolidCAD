@@ -1225,22 +1225,31 @@ export const App: React.FC = () => {
     setTextEdit(null);
   }, [textEdit, handleUpdateEntity, showToast]);
 
-  // Check startup DXF/DWG argument & register native Tauri drag-drop handler
+  const loadDxfTextRef = useRef(loadDxfText);
+  loadDxfTextRef.current = loadDxfText;
+  const startupDxfLoadedRef = useRef(false);
+
+  // Check startup DXF/DWG/SolidCAD argument ONCE on app launch
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || startupDxfLoadedRef.current) return;
+    startupDxfLoadedRef.current = true;
     tauriInvoke<{ filePath: string; content: string } | null>('get_startup_dxf')
       .then((res) => {
-        if (res) loadDxfText(res.content, res.filePath);
+        if (res) loadDxfTextRef.current(res.content, res.filePath);
       })
       .catch(() => {});
+  }, []);
 
+  // Register native Tauri drag-drop handler
+  useEffect(() => {
+    if (!isTauri()) return;
     window.__solidcadDropPaths = async (paths: string[]) => {
       for (const p of paths) {
         const lower = p.toLowerCase();
         if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg') && !lower.endsWith('.solidcad')) continue;
         try {
           const res = await tauriInvoke<{ filePath: string; content: string }>('read_cad_file', { filePath: p });
-          if (res) loadDxfText(res.content, res.filePath);
+          if (res) loadDxfTextRef.current(res.content, res.filePath);
         } catch (err) {
           showToast(`拖入打开失败：${String(err)}`);
         }
@@ -1249,7 +1258,7 @@ export const App: React.FC = () => {
     return () => {
       delete window.__solidcadDropPaths;
     };
-  }, [loadDxfText, showToast]);
+  }, [showToast]);
 
   // Electron menu actions
   useEffect(() => {
