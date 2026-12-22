@@ -1435,6 +1435,32 @@ export const App: React.FC = () => {
         onSave={handleSave}
         onSaveAs={handleSaveAs}
         onPrint={() => setShowPrintModal(true)}
+        onRegisterAssoc={
+          isTauri()
+            ? async () => {
+                try {
+                  const res = await tauriInvoke<{
+                    exePath: string;
+                    extensions: string[];
+                    hasExistingUserChoice: boolean;
+                  }>('register_file_associations');
+                  logAction('ASSOC', '一键设为默认打开软件成功', res);
+                  if (res.hasExistingUserChoice) {
+                    window.alert(
+                      '已成功注册 .dxf / .dwg / .solidcad 关联到 SolidCAD！\n\n' +
+                        '检测到您的系统此前曾将 .dxf/.dwg 绑定过其他软件（Windows 10/11 保护机制不允许静默覆盖）：\n' +
+                        '请右键任意 .dxf 文件 →「打开方式」→「选择其他应用」→ 选择「SolidCAD」并勾选「始终使用此应用打开」即可永久生效！'
+                    );
+                  } else {
+                    showToast('已将 .dxf / .dwg / .solidcad 设为默认用 SolidCAD 打开！');
+                  }
+                } catch (err) {
+                  logError('ASSOC', `注册默认文件关联失败: ${String(err)}`);
+                  showToast(`设置默认打开失败：${String(err)}`);
+                }
+              }
+            : undefined
+        }
         onUndo={handleUndo}
         onRedo={handleRedo}
         canUndo={currentTab.history.length > 0}

@@ -33,6 +33,12 @@ extern "system" {
     fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
 }
 
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn SHChangeNotify(w_event_id: i32, u_flags: u32, dw_item1: *const std::ffi::c_void, dw_item2: *const std::ffi::c_void);
+}
+
 fn format_local_timestamp() -> String {
     #[cfg(windows)]
     {
@@ -527,6 +533,129 @@ fn get_log_file_path() -> String {
     get_log_path().to_string_lossy().into_owned()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssocResult {
+    exe_path: String,
+    extensions: Vec<String>,
+    has_existing_user_choice: bool,
+}
+
+#[tauri::command]
+fn register_file_associations() -> Result<AssocResult, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("当前仅支持在 Windows 系统上一键注册文件关联".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
+        let exe_str = exe.to_string_lossy().into_owned();
+        let open_cmd = format!("\"{}\" \"%1\"", exe_str);
+        let icon_val = format!("\"{}\",0", exe_str);
+        let prog_id = "SolidCAD.Drawing";
+
+        let reg_add = |key: &str, value_name: Option<&str>, data: &str| -> Result<(), String> {
+            let mut cmd = Command::new("reg.exe");
+            cmd.creation_flags(CREATE_NO_WINDOW).arg("add").arg(key);
+            match value_name {
+                Some(name) => {
+                    cmd.arg("/v").arg(name);
+                }
+                None => {
+                    cmd.arg("/ve");
+                }
+            }
+            cmd.arg("/t").arg("REG_SZ").arg("/d").arg(data).arg("/f");
+            let status = cmd.status().map_err(|e| format!("调用 reg.exe 失败: {}", e))?;
+            if !status.success() {
+                return Err(format!("写入注册表失败: {}", key));
+            }
+            Ok(())
+        };
+
+        // 1. Register ProgID SolidCAD.Drawing under HKCU (no admin required!)
+        reg_add(&format!(r"HKCU\Software\Classes\{}", prog_id), None, "SolidCAD CAD 图纸与 3D 工程")?;
+        reg_add(&format!(r"HKCU\Software\Classes\{}\DefaultIcon", prog_id), None, &icon_val)?;
+        reg_add(&format!(r"HKCU\Software\Classes\{}\shell\open", prog_id), None, "使用 SolidCAD 打开")?;
+        reg_add(&format!(r"HKCU\Software\Classes\{}\shell\open\command", prog_id), None, &open_cmd)?;
+
+        // 2. Register under Applications\SolidCAD.exe so it appears cleanly in Windows "Open With"
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SolidCAD.exe");
+        reg_add(
+            &format!(r"HKCU\Software\Classes\Applications\{}", exe_name),
+            Some("FriendlyAppName"),
+            "SolidCAD",
+        )?;
+        reg_add(
+            &format!(r"HKCU\Software\Classes\Applications\{}\shell\open\command", exe_name),
+            None,
+            &open_cmd,
+        )?;
+
+        // 3. Associate .dxf, .dwg, .solidcad
+        let exts = [".dxf", ".dwg", ".solidcad"];
+        let mut has_existing_user_choice = false;
+        for ext in exts {
+            reg_add(&format!(r"HKCU\Software\Classes\{}", ext), None, prog_id)?;
+            reg_add(
+                &format!(r"HKCU\Software\Classes\{}\OpenWithProgids", ext),
+                Some(prog_id),
+                "",
+            )?;
+            reg_add(
+                &format!(r"HKCU\Software\Classes\Applications\{}\SupportedTypes", exe_name),
+                Some(ext),
+                "",
+            )?;
+            // Check if Windows Explorer UserChoice already locks this extension to another app
+            if let Ok(out) = Command::new("reg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "query",
+                    &format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{}\UserChoice", ext),
+                    "/v",
+                    "ProgId",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if !txt.contains(prog_id) && !txt.contains(exe_name) {
+                        has_existing_user_choice = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Notify Windows Explorer immediately to refresh file icons & associations
+        unsafe {
+            SHChangeNotify(0x08000000, 0x0000, std::ptr::null(), std::ptr::null());
+        }
+
+        write_backend_log(
+            "INFO",
+            "ASSOC",
+            &format!(
+                "已注册默认文件关联 (.dxf/.dwg/.solidcad) -> {} (hasExistingUserChoice={})",
+                exe_str, has_existing_user_choice
+            ),
+        );
+
+        Ok(AssocResult {
+            exe_path: exe_str,
+            extensions: exts.iter().map(|s| s.to_string()).collect(),
+            has_existing_user_choice,
+        })
+    }
+}
+
 #[tauri::command]
 fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), String> {
     window.set_title(&title).map_err(|e| e.to_string())
@@ -608,7 +737,8 @@ fn main() {
             read_cad_file,
             get_startup_dxf,
             append_logs,
-            get_log_file_path
+            get_log_file_path,
+            register_file_associations
         ])
         .run(tauri::generate_context!())
         .expect("error while running SolidCAD");

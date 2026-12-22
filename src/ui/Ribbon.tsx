@@ -38,6 +38,7 @@ import {
   Eye,
   Palette,
   Magnet,
+  Link2,
 } from 'lucide-react';
 import { ToolId } from '../core/types';
 
@@ -58,6 +59,7 @@ interface RibbonProps {
   onSave: () => void;
   onSaveAs: () => void;
   onPrint: () => void;
+  onRegisterAssoc?: () => void;
   onUndo: () => void;
   onRedo: () => void;
   canUndo: boolean;
@@ -134,6 +136,7 @@ export const Ribbon: React.FC<RibbonProps> = ({
   onSave,
   onSaveAs,
   onPrint,
+  onRegisterAssoc,
   onUndo,
   onRedo,
   canUndo,
@@ -197,6 +200,15 @@ export const Ribbon: React.FC<RibbonProps> = ({
           <button className="qbtn" onClick={onPrint} title="打印 / 框选打印范围 (Ctrl+P)">
             <Printer size={14} /> 打印
           </button>
+          {onRegisterAssoc && (
+            <button
+              className="qbtn"
+              onClick={onRegisterAssoc}
+              title="将 .dxf / .dwg / .solidcad 设为默认用 SolidCAD 打开（无需管理员权限）"
+            >
+              <Link2 size={13} /> 设为默认
+            </button>
+          )}
 
           <div className="v-sep" />
 
