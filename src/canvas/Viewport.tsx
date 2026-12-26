@@ -458,13 +458,31 @@ export const Viewport: React.FC<ViewportProps> = ({
       pe.push(...preview.entities.slice(doc.entities.length));
       pe.push({ id: '__prev_vec__', type: 'line', layer: '中心线', construction: true, x1: p0.x, y1: p0.y, x2: cur.x, y2: cur.y });
       label = { pos: cur, text: `${activeTool === 'copy' ? '复制' : '移动'} ΔX=${dx.toFixed(1)} ΔY=${dy.toFixed(1)}` };
-    } else if (activeTool === 'rotate' && drawSession.points.length === 1 && selectedIds.size > 0) {
-      const c = drawSession.points[0];
-      const deg = (Math.atan2(cur.y - c.y, cur.x - c.x) * 180) / Math.PI;
-      const preview = rotateSelectedEntities(doc.entities, [], Array.from(selectedIds), c, deg, true);
-      pe.push(...preview.entities.slice(doc.entities.length));
-      pe.push({ id: '__prev_vec__', type: 'line', layer: '中心线', construction: true, x1: c.x, y1: c.y, x2: cur.x, y2: cur.y });
-      label = { pos: cur, text: typedInput ? `旋转 ${typedInput}°↵` : `旋转 ${deg.toFixed(1)}° (可直接输角度回车)` };
+    } else if (activeTool === 'rotate') {
+      if (selectedIds.size === 0) {
+        label = { pos: cur, text: '请先框选要旋转的图形' };
+      } else if (drawSession.points.length === 0) {
+        label = { pos: cur, text: `已选 ${selectedIds.size} 个图元：点选第 1 个点（旋转基点）` };
+      } else if (drawSession.points.length === 1) {
+        const p1 = drawSession.points[0];
+        pe.push({ id: '__prev_ref__', type: 'line', layer: '中心线', construction: true, x1: p1.x, y1: p1.y, x2: cur.x, y2: cur.y });
+        label = { pos: cur, text: typedInput ? `旋转 ${typedInput}°↵` : '点选第 2 个点（确定旋转参考线）' };
+      } else if (drawSession.points.length >= 2) {
+        const p1 = drawSession.points[0];
+        const p2 = drawSession.points[1];
+        const { deltaDeg, snappedTarget, orthoLabel } = compute2PtRotate(p1, p2, cur);
+        const preview = rotateSelectedEntities(doc.entities, [], Array.from(selectedIds), p1, deltaDeg, true);
+        pe.push(...preview.entities.slice(doc.entities.length));
+        // Original reference line (P1 -> P2) & target direction line (P1 -> snappedTarget)
+        pe.push({ id: '__prev_ref__', type: 'line', layer: '中心线', construction: true, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y });
+        pe.push({ id: '__prev_vec__', type: 'line', layer: '尺寸标注', construction: true, x1: p1.x, y1: p1.y, x2: snappedTarget.x, y2: snappedTarget.y });
+        label = {
+          pos: cur,
+          text: typedInput
+            ? `旋转 ${typedInput}°↵`
+            : `沿参考线旋转 ${deltaDeg.toFixed(1)}°${orthoLabel ? ` [${orthoLabel}]` : ''} (点击确定或输角度回车)`,
+        };
+      }
     } else if (activeTool === 'mirror') {
       const axisId =
         pendingMirror?.axisLineId ||
@@ -923,15 +941,27 @@ export const Viewport: React.FC<ViewportProps> = ({
       return;
     }
 
-    // 6c. ROTATE (click center -> click angle direction or type degrees + Enter)
+    // 6c. ROTATE (2-point reference line rotation: pick P1 -> pick P2 to define reference line -> rotate along that line!)
     if (activeTool === 'rotate') {
-      if (selectedIds.size === 0) return;
+      if (selectedIds.size === 0) {
+        const hit = pickEntityAt(wp, tolWorld);
+        if (hit && hit.type !== 'dimension') {
+          onSelectChange(new Set([hit.id]));
+        } else {
+          setBoxSelect({ start: sp, end: sp });
+        }
+        return;
+      }
       if (drawSession.points.length === 0) {
         setDrawSession({ points: [pt], pointRefs: [] });
+      } else if (drawSession.points.length === 1) {
+        if (dist(drawSession.points[0], pt) < 1e-4) return;
+        setDrawSession({ points: [drawSession.points[0], pt], pointRefs: [] });
       } else {
-        const c = drawSession.points[0];
-        const deg = (Math.atan2(pt.y - c.y, pt.x - c.x) * 180) / Math.PI;
-        const res = rotateSelectedEntities(doc.entities, doc.constraints, Array.from(selectedIds), c, deg, false);
+        const p1 = drawSession.points[0];
+        const p2 = drawSession.points[1];
+        const { deltaDeg } = compute2PtRotate(p1, p2, pt);
+        const res = rotateSelectedEntities(doc.entities, doc.constraints, Array.from(selectedIds), p1, deltaDeg, false);
         if (res.changed) onCommitDoc(res.entities, res.constraints, res.message);
         setDrawSession({ points: [], pointRefs: [] });
       }
@@ -1834,6 +1864,42 @@ export const Viewport: React.FC<ViewportProps> = ({
     </div>
   );
 };
+
+function compute2PtRotate(
+  p1: Vec2,
+  p2: Vec2,
+  cursor: Vec2
+): { deltaDeg: number; snappedTarget: Vec2; orthoLabel: string | null } {
+  const baseAng = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+  let targetAng = Math.atan2(cursor.y - p1.y, cursor.x - p1.x);
+  const r = Math.max(10, dist(p1, cursor));
+
+  // Snap target ray to exact Horizontal (0 / 180) or Vertical (90 / -90) within ±4° for effortless straightening!
+  const orthoAngles: Array<{ ang: number; label: string }> = [
+    { ang: 0, label: '水平' },
+    { ang: Math.PI, label: '水平' },
+    { ang: -Math.PI, label: '水平' },
+    { ang: Math.PI / 2, label: '垂直' },
+    { ang: -Math.PI / 2, label: '垂直' },
+  ];
+  const snapRad = (4 * Math.PI) / 180;
+  let orthoLabel: string | null = null;
+  for (const oa of orthoAngles) {
+    if (Math.abs(targetAng - oa.ang) <= snapRad) {
+      targetAng = oa.ang;
+      orthoLabel = oa.label;
+      break;
+    }
+  }
+  const snappedTarget = {
+    x: p1.x + r * Math.cos(targetAng),
+    y: p1.y + r * Math.sin(targetAng),
+  };
+  let deltaDeg = ((targetAng - baseAng) * 180) / Math.PI;
+  while (deltaDeg > 180) deltaDeg -= 360;
+  while (deltaDeg <= -180) deltaDeg += 360;
+  return { deltaDeg, snappedTarget, orthoLabel };
+}
 
 function inferLinearDimOrientation(
   p1: Vec2,
