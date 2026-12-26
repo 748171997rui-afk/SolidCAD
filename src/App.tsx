@@ -26,7 +26,7 @@ import {
   translateEntities,
 } from './core/modify';
 import { exportDxf, hexToAci, parseDxf } from './core/dxf';
-import { base64ToUint8Array, parseDwgBytes } from './core/dwg';
+import { IMPORTED_DIM_LAYER, base64ToUint8Array, parseDwgBytes } from './core/dwg';
 import { PrintBounds, PrintSettings } from './core/print';
 import { createDemoPartBundle } from './core/sketchHelpers';
 import { findClosedContours } from './core/contours';
@@ -909,6 +909,28 @@ export const App: React.FC = () => {
         }
       } else {
         parsed = parseDxf(content);
+        // Move any pre-existing dimensions in opened DXF into the hidden-by-default '原图尺寸标注' layer
+        const hasDims = parsed.entities.some((e) => e.type === 'dimension');
+        if (hasDims) {
+          if (!parsed.layers.some((l) => l.name === IMPORTED_DIM_LAYER)) {
+            parsed.layers.push({
+              name: IMPORTED_DIM_LAYER,
+              color: '#6ee7b7',
+              aci: 3,
+              lineType: 'CONTINUOUS',
+              lineWeight: 0.2,
+              visible: false,
+              locked: false,
+            });
+          }
+          parsed.entities = parsed.entities.map((e) =>
+            e.type === 'dimension' ? { ...e, layer: IMPORTED_DIM_LAYER } : e
+          );
+        }
+        // Also hide pre-existing external DIM/标注 layers by default
+        parsed.layers = parsed.layers.map((l) =>
+          l.name !== '尺寸标注' && /dim|标注/i.test(l.name) ? { ...l, visible: false } : l
+        );
       }
 
       const centered = recenterEntitiesToOrigin(parsed.entities, parsed.constraints);
@@ -916,7 +938,9 @@ export const App: React.FC = () => {
       parsed.constraints = centered.constraints;
       parsed.filePath = filePath;
       const label = extractBaseName(filePath);
-      const fitView = computeFitTransform(parsed.entities);
+      const hiddenNames = new Set(parsed.layers.filter((l) => !l.visible).map((l) => l.name));
+      const visibleEnts = parsed.entities.filter((e) => !hiddenNames.has(e.layer));
+      const fitView = computeFitTransform(visibleEnts.length > 0 ? visibleEnts : parsed.entities);
 
       if (centered.shifted) {
         logAction('FILE', `导入图纸自动归位至原点: ${label}`, {
@@ -1601,6 +1625,28 @@ export const App: React.FC = () => {
         onToggleRelations={() => setShowRelations((v) => !v)}
         showShadedContours={showShadedContours}
         onToggleShadedContours={() => setShowShadedContours((v) => !v)}
+        hasImportedDims={doc.layers.some((l) => l.name === IMPORTED_DIM_LAYER || (l.name !== '尺寸标注' && /dim|标注/i.test(l.name)))}
+        showImportedDims={doc.layers.some(
+          (l) => (l.name === IMPORTED_DIM_LAYER || (l.name !== '尺寸标注' && /dim|标注/i.test(l.name))) && l.visible
+        )}
+        onToggleImportedDims={() => {
+          const anyVisible = doc.layers.some(
+            (l) => (l.name === IMPORTED_DIM_LAYER || (l.name !== '尺寸标注' && /dim|标注/i.test(l.name))) && l.visible
+          );
+          const nextVis = !anyVisible;
+          updateActiveTab((t) => ({
+            ...t,
+            doc: {
+              ...t.doc,
+              layers: t.doc.layers.map((l) =>
+                l.name === IMPORTED_DIM_LAYER || (l.name !== '尺寸标注' && /dim|标注/i.test(l.name))
+                  ? { ...l, visible: nextVis }
+                  : l
+              ),
+            },
+          }));
+          showToast(nextVis ? '已显示原图尺寸标注' : '已隐藏原图尺寸标注');
+        }}
         colorByStatus={colorByStatus}
         onToggleColorByStatus={() => setColorByStatus((v) => !v)}
         fileName={fileName}

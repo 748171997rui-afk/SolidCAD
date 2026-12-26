@@ -125,6 +125,8 @@ export function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
+export const IMPORTED_DIM_LAYER = '原图尺寸标注';
+
 /**
  * Parse a binary AutoCAD .dwg buffer directly into a SolidCAD CadDocument.
  */
@@ -147,6 +149,19 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
   const layerMap = new Map<string, Layer>();
   for (const l of doc.layers) layerMap.set(l.name, l);
 
+  // Dedicated layer for imported original drawing dimensions (hidden by default per user preference!)
+  const importedDimLayer: Layer = {
+    name: IMPORTED_DIM_LAYER,
+    color: '#6ee7b7',
+    aci: 3,
+    lineType: 'CONTINUOUS',
+    lineWeight: 0.2,
+    visible: false,
+    locked: false,
+  };
+  doc.layers.push(importedDimLayer);
+  layerMap.set(IMPORTED_DIM_LAYER, importedDimLayer);
+
   // 1. Import layers
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const rawLayers: any[] = db?.tables?.LAYER?.entries || [];
@@ -155,6 +170,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
     if (!name) continue;
     const aci = typeof rl.colorIndex === 'number' && rl.colorIndex > 0 && rl.colorIndex < 256 ? rl.colorIndex : 7;
     const color = aciToHex(aci);
+    const isDimLayerName = /dim|标注|尺寸/i.test(name);
     if (!layerMap.has(name)) {
       const layer: Layer = {
         name,
@@ -162,7 +178,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
         aci,
         lineType: 'CONTINUOUS',
         lineWeight: 0.25,
-        visible: !rl.off && !rl.frozen,
+        visible: isDimLayerName ? false : !rl.off && !rl.frozen,
         locked: false,
       };
       doc.layers.push(layer);
@@ -185,7 +201,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
   const MAX_ENTITIES = 35000;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const convertList = (list: any[], xf: Xform2D, depth: number, inheritedLayer?: string) => {
+  const convertList = (list: any[], xf: Xform2D, depth: number, inheritedLayer?: string, forceLayer?: string) => {
     if (!Array.isArray(list) || depth > 5 || entities.length >= MAX_ENTITIES) return;
     const uniformScale = (Math.abs(xf.sx) + Math.abs(xf.sy)) * 0.5;
 
@@ -195,7 +211,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
       if (t === 'VIEWPORT' || t === 'HATCH' || t === 'WIPEOUT' || t === 'IMAGE') continue;
 
       const rawLayer = String(e.layer || '').trim();
-      const layer = rawLayer && rawLayer !== '0' ? rawLayer : inheritedLayer || rawLayer || '0';
+      const layer = forceLayer || (rawLayer && rawLayer !== '0' ? rawLayer : inheritedLayer || rawLayer || '0');
       if (!layerMap.has(layer)) {
         const nl: Layer = { name: layer, color: '#e2e8f0', aci: 7, lineType: 'CONTINUOUS', lineWeight: 0.25, visible: true, locked: false };
         doc.layers.push(nl);
@@ -294,10 +310,11 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
           }
         }
       } else if (t === 'LEADER' && Array.isArray(e.vertices) && e.vertices.length >= 2) {
+        const leaderLayer = forceLayer || IMPORTED_DIM_LAYER;
         for (let i = 0; i < e.vertices.length - 1; i++) {
           const p1 = applyXform({ x: Number(e.vertices[i].x) || 0, y: Number(e.vertices[i].y) || 0 }, xf);
           const p2 = applyXform({ x: Number(e.vertices[i + 1].x) || 0, y: Number(e.vertices[i + 1].y) || 0 }, xf);
-          entities.push({ id: genId('ln'), type: 'line', layer, color, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y });
+          entities.push({ id: genId('ln'), type: 'line', layer: leaderLayer, color, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y });
         }
       } else if (t === 'INSERT' && e.name) {
         const blkEnts = blockMap.get(String(e.name));
@@ -311,13 +328,13 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
             sy: xf.sy * (Number(e.yScale) || 1),
             rot: xf.rot + (Number(e.rotation) || 0),
           };
-          convertList(blkEnts, childXf, depth + 1, layer);
+          convertList(blkEnts, childXf, depth + 1, layer, forceLayer);
         }
       } else if (t === 'DIMENSION' && e.name) {
-        // Expand AutoCAD's pre-rendered anonymous dimension block (*D...) so all dimensions & arrows appear!
+        // Expand AutoCAD's pre-rendered anonymous dimension block (*D...) into the hidden-by-default imported dimensions layer!
         const dimBlk = blockMap.get(String(e.name));
         if (dimBlk && dimBlk.length > 0) {
-          convertList(dimBlk, xf, depth + 1, layer);
+          convertList(dimBlk, xf, depth + 1, IMPORTED_DIM_LAYER, IMPORTED_DIM_LAYER);
         }
       }
     }

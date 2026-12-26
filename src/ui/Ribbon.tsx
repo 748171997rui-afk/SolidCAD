@@ -73,6 +73,9 @@ interface RibbonProps {
   onToggleRelations: () => void;
   showShadedContours: boolean;
   onToggleShadedContours: () => void;
+  hasImportedDims?: boolean;
+  showImportedDims?: boolean;
+  onToggleImportedDims?: () => void;
   colorByStatus: boolean;
   onToggleColorByStatus: () => void;
   fileName: string;
@@ -150,6 +153,9 @@ export const Ribbon: React.FC<RibbonProps> = ({
   onToggleRelations,
   showShadedContours,
   onToggleShadedContours,
+  hasImportedDims,
+  showImportedDims,
+  onToggleImportedDims,
   colorByStatus,
   onToggleColorByStatus,
   fileName,
@@ -252,6 +258,15 @@ export const Ribbon: React.FC<RibbonProps> = ({
           >
             <Layers size={13} /> 阴影轮廓
           </button>
+          {hasImportedDims && onToggleImportedDims && (
+            <button
+              className={`qbtn ${showImportedDims ? 'qbtn-on' : ''}`}
+              onClick={onToggleImportedDims}
+              title="显示/隐藏打开图纸自带的原有尺寸标注（默认隐藏）"
+            >
+              <Ruler size={13} /> 原图标注
+            </button>
+          )}
           <button
             className={`qbtn ${colorByStatus ? 'qbtn-on' : ''}`}
             onClick={onToggleColorByStatus}
