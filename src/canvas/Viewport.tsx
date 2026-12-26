@@ -105,6 +105,7 @@ interface DrawSession {
   firstEntityId?: string;
   dimPickedIds?: string[];
   dimPointRefs?: PointRef[];
+  dimLockedKind?: 'horizontal' | 'vertical';
 }
 
 export const Viewport: React.FC<ViewportProps> = ({
@@ -515,13 +516,26 @@ export const Viewport: React.FC<ViewportProps> = ({
         const p1 = resolvePointRef(doc.entities, ptRefs[0]);
         if (p1) {
           pe.push({ id: '__prev__', type: 'line', layer: '尺寸标注', construction: true, x1: p1.x, y1: p1.y, x2: cur.x, y2: cur.y });
-          label = { pos: cur, text: '点击第二个端点/圆心' };
+          label = {
+            pos: cur,
+            text:
+              snap?.kind === 'perpendicular'
+                ? `⊥ 垂足距离 = ${dist(p1, cur).toFixed(2)} mm（点击锁定）`
+                : '移向边线自动吸附垂足，或点第二个点',
+          };
         }
       } else if (ptRefs.length === 2) {
         const p1 = resolvePointRef(doc.entities, ptRefs[0]);
         const p2 = resolvePointRef(doc.entities, ptRefs[1]);
         if (p1 && p2) {
-          const { dimKind, value } = inferLinearDimOrientation(p1, p2, cur);
+          const inferred = inferLinearDimOrientation(p1, p2, cur);
+          const dimKind = drawSession.dimLockedKind || inferred.dimKind;
+          const value =
+            dimKind === 'horizontal'
+              ? Math.abs(p2.x - p1.x)
+              : dimKind === 'vertical'
+                ? Math.abs(p2.y - p1.y)
+                : dist(p1, p2);
           pDim = {
             id: '__prev_dim__',
             type: 'dimension',
@@ -746,12 +760,16 @@ export const Viewport: React.FC<ViewportProps> = ({
     const isDoubleClick = now - lastClickTimeRef.current < 320;
     lastClickTimeRef.current = now;
 
+    const dimFromPt =
+      activeTool === 'dimension' && drawSession.dimPointRefs?.length === 1
+        ? resolvePointRef(doc.entities, drawSession.dimPointRefs[0]) || undefined
+        : undefined;
     const curSnap = computeSnap({
       worldCursor: wp,
       toleranceWorld: tolWorld,
       entities: doc.entities,
       layers: doc.layers,
-      fromPoint: drawSession.points[drawSession.points.length - 1],
+      fromPoint: dimFromPt || drawSession.points[drawSession.points.length - 1],
       gridSnap,
     });
     const pt = curSnap.point;
@@ -1070,7 +1088,14 @@ export const Viewport: React.FC<ViewportProps> = ({
         const p1 = resolvePointRef(doc.entities, ptRefs[0]);
         const p2 = resolvePointRef(doc.entities, ptRefs[1]);
         if (p1 && p2) {
-          const { dimKind, value } = inferLinearDimOrientation(p1, p2, wp);
+          const inferred = inferLinearDimOrientation(p1, p2, wp);
+          const dimKind = drawSession.dimLockedKind || inferred.dimKind;
+          const value =
+            dimKind === 'horizontal'
+              ? Math.abs(p2.x - p1.x)
+              : dimKind === 'vertical'
+                ? Math.abs(p2.y - p1.y)
+                : dist(p1, p2);
           const dimId = genId('dim');
           const entIds = Array.from(new Set([ptRefs[0].entityId, ptRefs[1].entityId]));
           const dim: DimensionEntity = {
@@ -1095,7 +1120,7 @@ export const Viewport: React.FC<ViewportProps> = ({
             value,
             dimensionId: dimId,
           };
-          onCommitDoc([...doc.entities, dim], [...doc.constraints, con], '已放置两点智能尺寸');
+          onCommitDoc([...doc.entities, dim], [...doc.constraints, con], '已放置智能尺寸');
           onEditDimension(dim, sp);
         }
         setDrawSession({ points: [], pointRefs: [] });
@@ -1103,13 +1128,35 @@ export const Viewport: React.FC<ViewportProps> = ({
         return;
       }
 
-      // Case 2: Already picked 1 point -> pick 2nd point!
+      // Case 2: Already picked 1 point (e.g. Circle Center!) -> pick 2nd point OR perpendicular edge line!
       if (ptRefs.length === 1) {
-        if (isPointSnap && curSnap.pointRef) {
-          const p1 = resolvePointRef(doc.entities, ptRefs[0]);
-          const p2 = resolvePointRef(doc.entities, curSnap.pointRef);
-          if (p1 && p2 && dist(p1, p2) > 1e-4) {
-            setDrawSession({ points: [], pointRefs: [], dimPointRefs: [ptRefs[0], curSnap.pointRef] });
+        const p1 = resolvePointRef(doc.entities, ptRefs[0]);
+        if (p1) {
+          // 2a. Snapped perpendicular foot on a line, OR directly clicked a line -> Center/Point to Edge perpendicular distance!
+          const perpLine =
+            curSnap.kind === 'perpendicular' && curSnap.entityId
+              ? doc.entities.find((x): x is LineEntity => x.id === curSnap.entityId && x.type === 'line')
+              : hit && hit.type === 'line'
+                ? hit
+                : undefined;
+          if (perpLine && curSnap.kind !== 'endpoint' && curSnap.kind !== 'midpoint') {
+            const isVertEdge = Math.abs(perpLine.x2 - perpLine.x1) < Math.abs(perpLine.y2 - perpLine.y1);
+            const lockedKind: 'horizontal' | 'vertical' = isVertEdge ? 'horizontal' : 'vertical';
+            setDrawSession({
+              points: [],
+              pointRefs: [],
+              dimPointRefs: [ptRefs[0], { entityId: perpLine.id, kind: 'start' }],
+              dimLockedKind: lockedKind,
+            });
+            onSelectChange(new Set([ptRefs[0].entityId, perpLine.id]));
+            return;
+          }
+          // 2b. Snapped to another point / center / endpoint / midpoint
+          if (isPointSnap && curSnap.pointRef) {
+            const p2 = resolvePointRef(doc.entities, curSnap.pointRef);
+            if (p2 && dist(p1, p2) > 1e-4) {
+              setDrawSession({ points: [], pointRefs: [], dimPointRefs: [ptRefs[0], curSnap.pointRef] });
+            }
           }
         }
         return;
@@ -1138,6 +1185,18 @@ export const Viewport: React.FC<ViewportProps> = ({
         if (e1.type === 'line' && hit && hit.type === 'line' && hit.id !== e1.id) {
           setDrawSession({ points: [], pointRefs: [], dimPickedIds: [e1.id, hit.id] });
           onSelectChange(new Set([e1.id, hit.id]));
+          return;
+        }
+        // If first was a line and user clicks a circle center -> Circle Center to Edge perpendicular distance!
+        if (e1.type === 'line' && curSnap.kind === 'center' && curSnap.pointRef) {
+          const isVertEdge = Math.abs(e1.x2 - e1.x1) < Math.abs(e1.y2 - e1.y1);
+          setDrawSession({
+            points: [],
+            pointRefs: [],
+            dimPointRefs: [{ entityId: e1.id, kind: 'start' }, curSnap.pointRef],
+            dimLockedKind: isVertEdge ? 'horizontal' : 'vertical',
+          });
+          onSelectChange(new Set([e1.id, curSnap.pointRef.entityId]));
           return;
         }
         // Circle/Arc <-> Line -> Circle-edge (nearest quadrant) to Line clearance distance!
@@ -1632,7 +1691,11 @@ export const Viewport: React.FC<ViewportProps> = ({
       return;
     }
 
-    const fromPoint = drawSession.points[drawSession.points.length - 1];
+    const dimFromPtMove =
+      activeTool === 'dimension' && drawSession.dimPointRefs?.length === 1
+        ? resolvePointRef(doc.entities, drawSession.dimPointRefs[0]) || undefined
+        : undefined;
+    const fromPoint = dimFromPtMove || drawSession.points[drawSession.points.length - 1];
     const nextSnap = computeSnap({
       worldCursor: wp,
       toleranceWorld: tolWorld,

@@ -91,11 +91,14 @@ export function computeSnap(opts: SnapOptions): SnapResult {
       pushCand(en, 'endpoint', 1, e.id, { entityId: e.id, kind: 'end' });
       pushCand(mid, 'midpoint', 2, e.id, { entityId: e.id, kind: 'mid' });
 
-      // Perpendicular foot from fromPoint
+      // Perpendicular foot from fromPoint (high priority + generous tolerance so center-to-edge perpendicular snaps effortlessly!)
       if (fromPoint) {
         const proj = projectPointOnLine(fromPoint, e);
-        if (proj.t >= 0 && proj.t <= 1) {
-          pushCand(proj.point, 'perpendicular', 5, e.id);
+        if (proj.t >= -0.05 && proj.t <= 1.05) {
+          const d = dist(worldCursor, proj.point);
+          if (d <= toleranceWorld * 1.45) {
+            candidates.push({ point: proj.point, kind: 'perpendicular', priority: 1.5, distance: d, entityId: e.id });
+          }
         }
       }
     } else if (e.type === 'circle') {
