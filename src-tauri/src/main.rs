@@ -178,6 +178,33 @@ fn write_backend_log(level: &str, category: &str, msg: &str) {
 struct DxfFilePayload {
     file_path: String,
     content: String,
+    is_binary_dwg: bool,
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -355,12 +382,38 @@ fn load_cad_path(path_buf: &Path) -> Result<DxfFilePayload, String> {
         .map(|e| e.eq_ignore_ascii_case("dwg"))
         .unwrap_or(false);
     write_backend_log("INFO", "FILE", &format!("读取文件: {} (DWG={})", path_buf.display(), is_dwg));
-    let res = if is_dwg {
-        convert_dwg_to_dxf_text(path_buf)
-    } else {
-        read_text_lossy(path_buf)
-    };
-    match res {
+    if is_dwg {
+        // 1. If user has ODA File Converter or dwg2dxf installed, use it first
+        if let Ok(dxf_text) = convert_dwg_to_dxf_text(path_buf) {
+            write_backend_log(
+                "INFO",
+                "FILE",
+                &format!("外部转换器读取 DWG 成功: {} ({} bytes)", path_buf.display(), dxf_text.len()),
+            );
+            return Ok(DxfFilePayload {
+                file_path: path_buf.to_string_lossy().into_owned(),
+                content: dxf_text,
+                is_binary_dwg: false,
+            });
+        }
+        // 2. Otherwise pass raw binary DWG directly to built-in LibreDWG WASM parser (zero external install needed!)
+        let bytes = fs::read(path_buf).map_err(|e| {
+            write_backend_log("ERROR", "FILE", &format!("读取 DWG 失败: {} -> {}", path_buf.display(), e));
+            e.to_string()
+        })?;
+        write_backend_log(
+            "INFO",
+            "FILE",
+            &format!("内置 DWG WASM 引擎直读: {} ({} bytes)", path_buf.display(), bytes.len()),
+        );
+        return Ok(DxfFilePayload {
+            file_path: path_buf.to_string_lossy().into_owned(),
+            content: base64_encode(&bytes),
+            is_binary_dwg: true,
+        });
+    }
+
+    match read_text_lossy(path_buf) {
         Ok(content) => {
             write_backend_log(
                 "INFO",
@@ -370,6 +423,7 @@ fn load_cad_path(path_buf: &Path) -> Result<DxfFilePayload, String> {
             Ok(DxfFilePayload {
                 file_path: path_buf.to_string_lossy().into_owned(),
                 content,
+                is_binary_dwg: false,
             })
         }
         Err(err) => {
@@ -674,22 +728,20 @@ fn read_cad_file(file_path: String) -> Result<DxfFilePayload, String> {
 static STARTUP_DXF_CONSUMED: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
-fn get_startup_dxf() -> Option<DxfFilePayload> {
+fn get_startup_dxf() -> Result<Option<DxfFilePayload>, String> {
     if STARTUP_DXF_CONSUMED.swap(true, Ordering::SeqCst) {
-        return None;
+        return Ok(None);
     }
     for arg in std::env::args().skip(1) {
         let lower = arg.to_lowercase();
         if lower.ends_with(".dxf") || lower.ends_with(".dwg") || lower.ends_with(".solidcad") {
             let p = PathBuf::from(&arg);
             if p.exists() {
-                if let Ok(payload) = load_cad_path(&p) {
-                    return Some(payload);
-                }
+                return load_cad_path(&p).map(Some);
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn main() {

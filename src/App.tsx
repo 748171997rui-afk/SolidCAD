@@ -26,6 +26,7 @@ import {
   translateEntities,
 } from './core/modify';
 import { exportDxf, hexToAci, parseDxf } from './core/dxf';
+import { base64ToUint8Array, parseDwgBytes } from './core/dwg';
 import { PrintBounds, PrintSettings } from './core/print';
 import { createDemoPartBundle } from './core/sketchHelpers';
 import { findClosedContours } from './core/contours';
@@ -859,8 +860,8 @@ export const App: React.FC = () => {
   }, [tabs]);
 
   const loadDxfText = useCallback(
-    (content: string, filePath?: string) => {
-      if (content.trimStart().startsWith('{')) {
+    async (content: string, filePath?: string, isBinaryDwg = false) => {
+      if (!isBinaryDwg && content.trimStart().startsWith('{')) {
         try {
           const proj = JSON.parse(content) as {
             solidcadProject?: boolean;
@@ -896,7 +897,20 @@ export const App: React.FC = () => {
         }
       }
 
-      const parsed = parseDxf(content);
+      let parsed: CadDocument;
+      if (isBinaryDwg) {
+        showToast('正在使用内置 DWG 引擎解析图纸...');
+        try {
+          parsed = await parseDwgBytes(base64ToUint8Array(content));
+        } catch (err) {
+          logError('DWG', `内置 DWG 解析失败: ${String(err)}`);
+          showToast(`DWG 解析失败：${String(err)}`);
+          return;
+        }
+      } else {
+        parsed = parseDxf(content);
+      }
+
       const centered = recenterEntitiesToOrigin(parsed.entities, parsed.constraints);
       parsed.entities = centered.entities;
       parsed.constraints = centered.constraints;
@@ -908,6 +922,7 @@ export const App: React.FC = () => {
         logAction('FILE', `导入图纸自动归位至原点: ${label}`, {
           offsetX: Number(centered.offset.x.toFixed(2)),
           offsetY: Number(centered.offset.y.toFixed(2)),
+          entities: parsed.entities.length,
         });
       }
 
@@ -950,11 +965,11 @@ export const App: React.FC = () => {
   const handleOpen = useCallback(async () => {
     try {
       if (isTauri()) {
-        const res = await tauriInvoke<{ filePath: string; content: string } | null>('open_dxf_file');
-        if (res) loadDxfText(res.content, res.filePath);
+        const res = await tauriInvoke<{ filePath: string; content: string; isBinaryDwg?: boolean } | null>('open_dxf_file');
+        if (res) await loadDxfText(res.content, res.filePath, Boolean(res.isBinaryDwg));
       } else if (window.cadApi?.isElectron) {
         const res = await window.cadApi.openDxf();
-        if (res) loadDxfText(res.content, res.filePath);
+        if (res) await loadDxfText(res.content, res.filePath, false);
       } else {
         fileInputRef.current?.click();
       }
@@ -1233,12 +1248,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isTauri() || startupDxfLoadedRef.current) return;
     startupDxfLoadedRef.current = true;
-    tauriInvoke<{ filePath: string; content: string } | null>('get_startup_dxf')
+    tauriInvoke<{ filePath: string; content: string; isBinaryDwg?: boolean } | null>('get_startup_dxf')
       .then((res) => {
-        if (res) loadDxfTextRef.current(res.content, res.filePath);
+        if (res) void loadDxfTextRef.current(res.content, res.filePath, Boolean(res.isBinaryDwg));
       })
-      .catch(() => {});
-  }, []);
+      .catch((err) => {
+        logError('FILE', `启动打开图纸失败: ${String(err)}`);
+        showToast(`打开图纸失败：${String(err)}`);
+      });
+  }, [showToast]);
 
   // Register native Tauri drag-drop handler
   useEffect(() => {
@@ -1248,8 +1266,8 @@ export const App: React.FC = () => {
         const lower = p.toLowerCase();
         if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg') && !lower.endsWith('.solidcad')) continue;
         try {
-          const res = await tauriInvoke<{ filePath: string; content: string }>('read_cad_file', { filePath: p });
-          if (res) loadDxfTextRef.current(res.content, res.filePath);
+          const res = await tauriInvoke<{ filePath: string; content: string; isBinaryDwg?: boolean }>('read_cad_file', { filePath: p });
+          if (res) await loadDxfTextRef.current(res.content, res.filePath, Boolean(res.isBinaryDwg));
         } catch (err) {
           showToast(`拖入打开失败：${String(err)}`);
         }
