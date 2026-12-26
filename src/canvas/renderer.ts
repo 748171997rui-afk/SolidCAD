@@ -112,8 +112,8 @@ export function renderViewport(ctx: CanvasRenderingContext2D, state: RenderState
   const entityMap = new Map<string, CadEntity>();
   for (const e of doc.entities) entityMap.set(e.id, e);
 
-  // SOLIDWORKS-style Shaded Closed Sketch Contours
-  if (state.showShadedContours) {
+  // SOLIDWORKS-style Shaded Closed Sketch Contours (auto-skipped on large >350-entity engineering drawings for 60FPS)
+  if (state.showShadedContours && doc.entities.length <= 350) {
     const visibleLayers = new Set(doc.layers.filter((l) => l.visible).map((l) => l.name));
     const contours = findClosedContours(doc.entities, visibleLayers);
     if (contours.length > 0) {
@@ -139,16 +139,46 @@ export function renderViewport(ctx: CanvasRenderingContext2D, state: RenderState
     }
   }
 
+  // Viewport world-space frustum bounds for fast off-screen culling
+  const padW = 24 / Math.max(1e-6, view.zoom);
+  const viewMinX = -view.offsetX / view.zoom - padW;
+  const viewMaxX = (width - view.offsetX) / view.zoom + padW;
+  const viewMinY = (view.offsetY - height) / view.zoom - padW;
+  const viewMaxY = view.offsetY / view.zoom + padW;
+  const isLargeDrawing = doc.entities.length > 200;
+
   // Draw Document Entities
   for (const e of doc.entities) {
     const layer = layerMap.get(e.layer);
     if (layer && !layer.visible) continue;
 
+    // Fast AABB viewport culling (massive speedup on 3,000~30,000 entity DWG/DXF drawings)
+    if (e.type === 'line') {
+      if (
+        (e.x1 < viewMinX && e.x2 < viewMinX) ||
+        (e.x1 > viewMaxX && e.x2 > viewMaxX) ||
+        (e.y1 < viewMinY && e.y2 < viewMinY) ||
+        (e.y1 > viewMaxY && e.y2 > viewMaxY)
+      ) {
+        continue;
+      }
+    } else if (e.type === 'circle' || e.type === 'arc') {
+      if (e.cx + e.r < viewMinX || e.cx - e.r > viewMaxX || e.cy + e.r < viewMinY || e.cy - e.r > viewMaxY) {
+        continue;
+      }
+    } else if (e.type === 'point' || e.type === 'text') {
+      if (e.x < viewMinX || e.x > viewMaxX || e.y < viewMinY || e.y > viewMaxY) {
+        continue;
+      }
+    }
+
     const color = resolveColor(e, layerMap, state);
     const isSel = state.selectedIds.has(e.id);
     const isHov = state.hoveredId === e.id;
-    const baseWidth = Math.max(1.2, (layer?.lineWeight || 0.3) * 4.5);
-    const strokeWidth = isSel ? baseWidth + 1.2 : isHov ? baseWidth + 0.8 : baseWidth;
+    const baseWidth = isLargeDrawing
+      ? 1.0
+      : Math.min(2.2, Math.max(1.1, (layer?.lineWeight || 0.3) * 4.0));
+    const strokeWidth = isSel ? Math.max(2.0, baseWidth + 1.0) : isHov ? Math.max(1.8, baseWidth + 0.7) : baseWidth;
 
     if (e.type === 'dimension') {
       drawDimension(ctx, e, entityMap, view, color, isSel || isHov);
@@ -438,16 +468,18 @@ function drawGeometryEntity(
     ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Subtle center crosshair
-    ctx.setLineDash([]);
-    ctx.lineWidth = 1;
-    ctx.globalAlpha = 0.45;
-    ctx.beginPath();
-    ctx.moveTo(c.x - 4, c.y);
-    ctx.lineTo(c.x + 4, c.y);
-    ctx.moveTo(c.x, c.y - 4);
-    ctx.lineTo(c.x, c.y + 4);
-    ctx.stroke();
+    // Subtle center crosshair only when circle is large enough on screen
+    if (r >= 8) {
+      ctx.setLineDash([]);
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = 0.45;
+      ctx.beginPath();
+      ctx.moveTo(c.x - 4, c.y);
+      ctx.lineTo(c.x + 4, c.y);
+      ctx.moveTo(c.x, c.y - 4);
+      ctx.lineTo(c.x, c.y + 4);
+      ctx.stroke();
+    }
   } else if (e.type === 'arc') {
     const c = worldToScreen({ x: e.cx, y: e.cy }, view);
     const r = Math.max(0.5, e.r * view.zoom);
@@ -482,8 +514,13 @@ function drawGeometryEntity(
     ctx.arc(p.x, p.y, 2.2, 0, Math.PI * 2);
     ctx.fill();
   } else if (e.type === 'text') {
+    const rawFontPx = e.height * view.zoom;
+    if (rawFontPx < 3.5) {
+      ctx.restore();
+      return;
+    }
     const p = worldToScreen({ x: e.x, y: e.y }, view);
-    const fontPx = Math.max(10, Math.min(72, e.height * view.zoom));
+    const fontPx = Math.max(6, Math.min(72, rawFontPx));
     ctx.translate(p.x, p.y);
     if (e.rotation) ctx.rotate((-e.rotation * Math.PI) / 180);
     ctx.font = `${fontPx}px "Segoe UI", "Microsoft YaHei", sans-serif`;

@@ -322,7 +322,7 @@ export const App: React.FC = () => {
   );
 
   const sketchContourCount = useMemo(
-    () => findClosedContours(doc.entities).length,
+    () => (doc.entities.length > 350 ? 0 : findClosedContours(doc.entities).length),
     [doc.entities]
   );
 
@@ -1060,37 +1060,113 @@ export const App: React.FC = () => {
 
   const handleCopyClipboard = useCallback(() => {
     const picked = doc.entities.filter((e) => selectedIds.has(e.id) && e.type !== 'dimension');
-    if (picked.length === 0) return;
-    setClipboard({ sourceTabId: currentTab.id, entities: JSON.parse(JSON.stringify(picked)) });
-    showToast(`已复制 ${picked.length} 个图元（可按 Ctrl+V 粘贴到当前或其它标签页）`);
+    if (picked.length === 0) {
+      showToast('请先选中要复制的图元');
+      return;
+    }
+    const payload = { sourceTabId: currentTab.id, entities: JSON.parse(JSON.stringify(picked)) as CadEntity[] };
+    setClipboard(payload);
+    try {
+      const json = JSON.stringify(payload);
+      localStorage.setItem('solidcad_clipboard_v1', json);
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(`SOLIDCAD_CLIP:${json}`).catch(() => {});
+      }
+    } catch {
+      // Ignore clipboard permission errors
+    }
+    showToast(`已复制 ${picked.length} 个图元（支持跨标签页/跨窗口 Ctrl+V 粘贴）`);
   }, [doc.entities, selectedIds, currentTab.id, showToast]);
 
-  const handlePasteClipboard = useCallback(() => {
-    if (!clipboard || clipboard.entities.length === 0) return;
-    const sameTab = clipboard.sourceTabId === currentTab.id;
-    const offset = sameTab ? 15 : 0;
-    const pasted: CadEntity[] = clipboard.entities.map((e) => {
+  const handlePasteClipboard = useCallback(async () => {
+    let source = clipboard;
+    // Also check localStorage & system clipboard so copy/paste works across separate SolidCAD windows!
+    if (!source || source.entities.length === 0) {
+      try {
+        const rawLs = localStorage.getItem('solidcad_clipboard_v1');
+        if (rawLs) {
+          const parsed = JSON.parse(rawLs) as { sourceTabId: string; entities: CadEntity[] };
+          if (Array.isArray(parsed?.entities) && parsed.entities.length > 0) source = parsed;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!source || source.entities.length === 0) {
+      try {
+        if (navigator.clipboard?.readText) {
+          const txt = await navigator.clipboard.readText();
+          if (txt.startsWith('SOLIDCAD_CLIP:')) {
+            const parsed = JSON.parse(txt.slice('SOLIDCAD_CLIP:'.length)) as { sourceTabId: string; entities: CadEntity[] };
+            if (Array.isArray(parsed?.entities) && parsed.entities.length > 0) source = parsed;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!source || source.entities.length === 0) {
+      showToast('剪贴板为空，请先选中图元按 Ctrl+C 复制');
+      return;
+    }
+
+    const sameTab = source.sourceTabId === currentTab.id;
+    const isTargetBlank = doc.entities.length === 0;
+    let dx = sameTab ? 15 : 0;
+    let dy = sameTab ? 15 : 0;
+
+    if (!sameTab) {
+      const b = computeBounds(source.entities);
+      if (b) {
+        const cx = (b.minX + b.maxX) * 0.5;
+        const cy = (b.minY + b.maxY) * 0.5;
+        if (isTargetBlank) {
+          // Recenter cleanly to Origin (0,0) when pasting into a blank new drawing!
+          dx = -cx;
+          dy = -cy;
+        } else {
+          // Place around current viewport center so pasted entities are immediately visible
+          const viewCenterX = (window.innerWidth * 0.45 - view.offsetX) / Math.max(1e-6, view.zoom);
+          const viewCenterY = (view.offsetY - window.innerHeight * 0.45) / Math.max(1e-6, view.zoom);
+          dx = viewCenterX - cx;
+          dy = viewCenterY - cy;
+        }
+      }
+    }
+
+    const pasted: CadEntity[] = source.entities.map((e) => {
       const id = genId(e.type.slice(0, 2));
       if (e.type === 'line') {
-        return { ...e, id, fixed: false, x1: e.x1 + offset, y1: e.y1 + offset, x2: e.x2 + offset, y2: e.y2 + offset };
+        return { ...e, id, fixed: false, x1: e.x1 + dx, y1: e.y1 + dy, x2: e.x2 + dx, y2: e.y2 + dy };
       }
       if (e.type === 'circle' || e.type === 'arc') {
-        return { ...e, id, fixed: false, cx: e.cx + offset, cy: e.cy + offset };
+        return { ...e, id, fixed: false, cx: e.cx + dx, cy: e.cy + dy };
       }
       if (e.type === 'spline') {
-        return { ...e, id, fixed: false, points: e.points.map((p) => ({ x: p.x + offset, y: p.y + offset })) };
+        return { ...e, id, fixed: false, points: e.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) };
       }
       if (e.type === 'point') {
-        return { ...e, id, fixed: false, x: e.x + offset, y: e.y + offset };
+        return { ...e, id, fixed: false, x: e.x + dx, y: e.y + dy };
       }
       if (e.type === 'text') {
-        return { ...e, id, x: e.x + offset, y: e.y + offset };
+        return { ...e, id, x: e.x + dx, y: e.y + dy };
       }
       return { ...e, id };
     });
-    commitDoc([...doc.entities, ...pasted], doc.constraints, `已粘贴 ${pasted.length} 个图元`);
+
+    const nextEntities = [...doc.entities, ...pasted];
+    commitDoc(
+      nextEntities,
+      doc.constraints,
+      isTargetBlank
+        ? `已粘贴 ${pasted.length} 个图元并归位至原点（可直接按 M 镜像或拉伸 3D）`
+        : `已粘贴 ${pasted.length} 个图元`
+    );
     setSelectedIds(new Set(pasted.map((p) => p.id)));
-  }, [clipboard, currentTab.id, doc.entities, doc.constraints, commitDoc]);
+    if (isTargetBlank) {
+      setView(computeFitTransform(pasted));
+    }
+  }, [clipboard, currentTab.id, doc.entities, doc.constraints, view.offsetX, view.offsetY, view.zoom, commitDoc, setView, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedIds.size === 0) return;

@@ -614,9 +614,27 @@ export const Viewport: React.FC<ViewportProps> = ({
   function pickEntityAt(worldPos: Vec2, tolWorld: number): CadEntity | null {
     const visibleLayers = new Set(doc.layers.filter((l) => l.visible).map((l) => l.name));
     let best: { e: CadEntity; d: number } | null = null;
+    const wx = worldPos.x;
+    const wy = worldPos.y;
     for (const e of doc.entities) {
       if (!visibleLayers.has(e.layer)) continue;
       const hitTol = e.type === 'dimension' ? tolWorld * 2.2 : tolWorld;
+      // Fast AABB pre-reject before expensive distance math
+      if (e.type === 'line') {
+        if (
+          wx < Math.min(e.x1, e.x2) - hitTol ||
+          wx > Math.max(e.x1, e.x2) + hitTol ||
+          wy < Math.min(e.y1, e.y2) - hitTol ||
+          wy > Math.max(e.y1, e.y2) + hitTol
+        ) {
+          continue;
+        }
+      } else if (e.type === 'circle' || e.type === 'arc') {
+        const rTol = e.r + hitTol;
+        if (Math.abs(wx - e.cx) > rTol || Math.abs(wy - e.cy) > rTol) continue;
+      } else if (e.type === 'point') {
+        if (Math.abs(wx - e.x) > hitTol || Math.abs(wy - e.y) > hitTol) continue;
+      }
       const d = distToEntity(worldPos, e).distance;
       if (d <= hitTol && (!best || d < best.d)) {
         best = { e, d };
@@ -1504,6 +1522,14 @@ export const Viewport: React.FC<ViewportProps> = ({
     // Box selection drag
     if (boxSelect) {
       setBoxSelect({ ...boxSelect, end: sp });
+      return;
+    }
+
+    // Fast path for browsing/selecting on large engineering drawings (>250 entities): skip heavy snap computation
+    if (activeTool === 'select' && doc.entities.length > 250) {
+      const hit = pickEntityAt(wp, tolWorld);
+      const nextHov = hit ? hit.id : null;
+      if (nextHov !== hoveredId) setHoveredId(nextHov);
       return;
     }
 

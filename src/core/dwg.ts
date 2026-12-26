@@ -161,7 +161,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
         color,
         aci,
         lineType: 'CONTINUOUS',
-        lineWeight: 1,
+        lineWeight: 0.25,
         visible: !rl.off && !rl.frozen,
         locked: false,
       };
@@ -197,7 +197,7 @@ export async function parseDwgBytes(bytes: Uint8Array, wasmDir?: string): Promis
       const rawLayer = String(e.layer || '').trim();
       const layer = rawLayer && rawLayer !== '0' ? rawLayer : inheritedLayer || rawLayer || '0';
       if (!layerMap.has(layer)) {
-        const nl: Layer = { name: layer, color: '#e2e8f0', aci: 7, lineType: 'CONTINUOUS', lineWeight: 1, visible: true, locked: false };
+        const nl: Layer = { name: layer, color: '#e2e8f0', aci: 7, lineType: 'CONTINUOUS', lineWeight: 0.25, visible: true, locked: false };
         doc.layers.push(nl);
         layerMap.set(layer, nl);
       }
