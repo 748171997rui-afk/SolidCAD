@@ -150,6 +150,11 @@ export const Viewport: React.FC<ViewportProps> = ({
   const [gestureWheel, setGestureWheel] = useState<{ origin: Vec2; current: Vec2; activeDir: 'up' | 'right' | 'down' | 'left' | null } | undefined>(undefined);
   const [trimTrail, setTrimTrail] = useState<Vec2[]>([]);
   const [typedInput, setTypedInput] = useState<string>('');
+  const [pendingMirror, setPendingMirror] = useState<{
+    sourceIds: string[];
+    axisLineId: string;
+    copy: boolean;
+  } | null>(null);
 
   const rmbStartRef = useRef<Vec2 | null>(null);
   const rmbGestureActiveRef = useRef(false);
@@ -178,6 +183,7 @@ export const Viewport: React.FC<ViewportProps> = ({
     setMeasureSegment(undefined);
     setTrimTrail([]);
     setTypedInput('');
+    setPendingMirror(null);
     if (activeTool !== 'measure') onMeasureResult(null);
     hasLeftAnchorRef.current = false;
     returnedToAnchorRef.current = false;
@@ -202,6 +208,10 @@ export const Viewport: React.FC<ViewportProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'Escape') {
+        if (pendingMirror) {
+          setPendingMirror(null);
+          return;
+        }
         if (
           drawSession.points.length > 0 ||
           drawSession.firstEntityId ||
@@ -214,6 +224,21 @@ export const Viewport: React.FC<ViewportProps> = ({
         } else {
           onCancelTool();
         }
+        return;
+      }
+
+      if (e.key === 'Enter' && pendingMirror) {
+        e.preventDefault();
+        const res = mirrorEntities(
+          doc.entities,
+          doc.constraints,
+          pendingMirror.sourceIds,
+          pendingMirror.axisLineId,
+          pendingMirror.copy
+        );
+        if (res.changed) onCommitDoc(res.entities, res.constraints, res.message);
+        setPendingMirror(null);
+        onCancelTool();
         return;
       }
       // SOLIDWORKS 'A' key while drawing a line toggles Tangent Arc mode deliberately
@@ -440,6 +465,30 @@ export const Viewport: React.FC<ViewportProps> = ({
       pe.push(...preview.entities.slice(doc.entities.length));
       pe.push({ id: '__prev_vec__', type: 'line', layer: '中心线', construction: true, x1: c.x, y1: c.y, x2: cur.x, y2: cur.y });
       label = { pos: cur, text: typedInput ? `旋转 ${typedInput}°↵` : `旋转 ${deg.toFixed(1)}° (可直接输角度回车)` };
+    } else if (activeTool === 'mirror') {
+      const axisId =
+        pendingMirror?.axisLineId ||
+        (selectedIds.size > 0 && hoveredId && doc.entities.find((x) => x.id === hoveredId)?.type === 'line'
+          ? hoveredId
+          : null);
+      const srcIds = pendingMirror ? pendingMirror.sourceIds : Array.from(selectedIds);
+      if (axisId && srcIds.length > 0) {
+        const preview = mirrorEntities(doc.entities, [], srcIds, axisId, true);
+        if (preview.changed) {
+          pe.push(...preview.entities.slice(doc.entities.length));
+        }
+        const axisEnt = doc.entities.find((x) => x.id === axisId);
+        if (axisEnt && axisEnt.type === 'line') {
+          pe.push({ ...axisEnt, id: '__prev_mirror_axis__', construction: true });
+        }
+        if (!pendingMirror) {
+          label = { pos: cur, text: '点击该中心线锁定镜像预览' };
+        }
+      } else if (selectedIds.size === 0) {
+        label = { pos: cur, text: '请先框选要镜像的图形' };
+      } else {
+        label = { pos: cur, text: `已选 ${selectedIds.size} 个图元：请点击中心线/直线预览镜像` };
+      }
     } else if (activeTool === 'dimension') {
       const ptRefs = drawSession.dimPointRefs || [];
       const ids = drawSession.dimPickedIds || [];
@@ -545,7 +594,7 @@ export const Viewport: React.FC<ViewportProps> = ({
     }
 
     return { previewEntities: pe, previewDimension: pDim, previewLabel: label };
-  }, [activeTool, drawSession, snap, doc.entities, doc.activeLayer, toolParams, typedInput]);
+  }, [activeTool, drawSession, snap, doc.entities, doc.activeLayer, toolParams, typedInput, pendingMirror, hoveredId, selectedIds]);
 
   // Render canvas
   useEffect(() => {
@@ -612,12 +661,12 @@ export const Viewport: React.FC<ViewportProps> = ({
   }
 
   function pickEntityAt(worldPos: Vec2, tolWorld: number): CadEntity | null {
-    const visibleLayers = new Set(doc.layers.filter((l) => l.visible).map((l) => l.name));
+    const hiddenLayers = new Set(doc.layers.filter((l) => !l.visible).map((l) => l.name));
     let best: { e: CadEntity; d: number } | null = null;
     const wx = worldPos.x;
     const wy = worldPos.y;
     for (const e of doc.entities) {
-      if (!visibleLayers.has(e.layer)) continue;
+      if (hiddenLayers.has(e.layer)) continue;
       const hitTol = e.type === 'dimension' ? tolWorld * 2.2 : tolWorld;
       // Fast AABB pre-reject before expensive distance math
       if (e.type === 'line') {
@@ -828,12 +877,32 @@ export const Viewport: React.FC<ViewportProps> = ({
       return;
     }
 
-    // 6. MIRROR (pick axis line to mirror currently selected entities)
+    // 6. MIRROR (SOLIDWORKS flow: box-select entities -> pick axis line for LIVE PREVIEW -> click Confirm!)
     if (activeTool === 'mirror') {
+      if (selectedIds.size === 0) {
+        // Allow direct box-select or single click to pick entities to mirror
+        const hit = pickEntityAt(wp, tolWorld);
+        if (hit && hit.type !== 'dimension') {
+          onSelectChange(new Set([hit.id]));
+        } else {
+          setBoxSelect({ start: sp, end: sp });
+        }
+        return;
+      }
       const hit = pickEntityAt(wp, tolWorld);
       if (hit && hit.type === 'line') {
-        const res = mirrorEntities(doc.entities, doc.constraints, Array.from(selectedIds), hit.id, toolParams.mirrorCopy);
-        if (res.changed) onCommitDoc(res.entities, res.constraints, res.message);
+        const srcIds = Array.from(selectedIds).filter((id) => id !== hit.id);
+        if (srcIds.length > 0) {
+          setPendingMirror({
+            sourceIds: srcIds,
+            axisLineId: hit.id,
+            copy: toolParams.mirrorCopy,
+          });
+        }
+      } else {
+        // Clicking empty space in mirror mode starts a new box selection of entities to mirror
+        setPendingMirror(null);
+        setBoxSelect({ start: sp, end: sp });
       }
       return;
     }
@@ -1656,10 +1725,10 @@ export const Viewport: React.FC<ViewportProps> = ({
       const minY = Math.min(wStart.y, wEnd.y);
       const maxY = Math.max(wStart.y, wEnd.y);
       if (Math.hypot(boxSelect.end.x - boxSelect.start.x, boxSelect.end.y - boxSelect.start.y) > 4) {
-        const visibleLayers = new Set(doc.layers.filter((l) => l.visible).map((l) => l.name));
+        const hiddenLayers = new Set(doc.layers.filter((l) => !l.visible).map((l) => l.name));
         const next = new Set<string>();
         for (const ent of doc.entities) {
-          if (!visibleLayers.has(ent.layer)) continue;
+          if (hiddenLayers.has(ent.layer)) continue;
           if (entityInBox(ent, minX, minY, maxX, maxY, crossing)) next.add(ent.id);
         }
         onSelectChange(next);
@@ -1704,6 +1773,64 @@ export const Viewport: React.FC<ViewportProps> = ({
         onMouseLeave={handleMouseUp}
         onWheel={handleWheel}
       />
+
+      {/* SOLIDWORKS-style Mirror Preview Confirmation Card */}
+      {pendingMirror && (
+        <div
+          className="feat3d-floating-dialog"
+          style={{ width: 280, top: 14, right: 14 }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="print-header">
+            <div className="print-title">镜像预览 — 确认</div>
+            <button className="icon-btn" onClick={() => setPendingMirror(null)}>✕</button>
+          </div>
+          <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="pm-hint">
+              已框选 <b style={{ color: '#4ade80' }}>{pendingMirror.sourceIds.length} 个</b> 图元，已选定镜像中心线（画布虚线为预览效果）
+            </div>
+            <label className="pm-check">
+              <input
+                type="checkbox"
+                checked={pendingMirror.copy}
+                onChange={(e) => setPendingMirror({ ...pendingMirror, copy: e.target.checked })}
+              />
+              <span>复制（保留原图形）</span>
+            </label>
+          </div>
+          <div className="print-footer">
+            <button className="qbtn" onClick={() => setPendingMirror(null)}>重选轴线</button>
+            <div className="print-footer-actions">
+              <button
+                className="qbtn"
+                onClick={() => {
+                  setPendingMirror(null);
+                  onCancelTool();
+                }}
+              >
+                取消
+              </button>
+              <button
+                className="qbtn qbtn-primary"
+                onClick={() => {
+                  const res = mirrorEntities(
+                    doc.entities,
+                    doc.constraints,
+                    pendingMirror.sourceIds,
+                    pendingMirror.axisLineId,
+                    pendingMirror.copy
+                  );
+                  if (res.changed) onCommitDoc(res.entities, res.constraints, res.message);
+                  setPendingMirror(null);
+                  onCancelTool();
+                }}
+              >
+                ✓ 确定镜像
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

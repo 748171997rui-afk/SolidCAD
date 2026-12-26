@@ -33,7 +33,7 @@ export function computeSnap(opts: SnapOptions): SnapResult {
     gridSize = 10,
   } = opts;
 
-  const visibleLayers = new Set(layers.filter((l) => l.visible).map((l) => l.name));
+  const hiddenLayers = new Set(layers.filter((l) => !l.visible).map((l) => l.name));
   const cx = worldCursor.x;
   const cy = worldCursor.y;
   const aabbPad = toleranceWorld * 3.5;
@@ -42,7 +42,7 @@ export function computeSnap(opts: SnapOptions): SnapResult {
   // Fast AABB pre-filter so snapping stays <0.5ms even on 10,000+ entity engineering DWG drawings!
   const activeEntities: CadEntity[] = [];
   for (const e of entities) {
-    if (!visibleLayers.has(e.layer) || e.type === 'dimension' || e.type === 'text') continue;
+    if (hiddenLayers.has(e.layer) || e.type === 'dimension' || e.type === 'text') continue;
     if (excludeEntityIds && excludeEntityIds.has(e.id)) continue;
     if (isLarge) {
       if (e.type === 'line') {

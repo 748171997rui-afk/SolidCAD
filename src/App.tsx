@@ -1154,6 +1154,30 @@ export const App: React.FC = () => {
       return { ...e, id };
     });
 
+    // Ensure any layer names referenced by pasted entities exist in the target document's layers list!
+    const existingLayerNames = new Set(doc.layers.map((l) => l.name));
+    const missingLayers: Layer[] = [];
+    for (const pe of pasted) {
+      if (pe.layer && !existingLayerNames.has(pe.layer)) {
+        existingLayerNames.add(pe.layer);
+        missingLayers.push({
+          name: pe.layer,
+          color: pe.color || '#e2e8f0',
+          aci: pe.color ? hexToAci(pe.color) : 7,
+          lineType: 'CONTINUOUS',
+          lineWeight: 0.25,
+          visible: true,
+          locked: false,
+        });
+      }
+    }
+    if (missingLayers.length > 0) {
+      updateActiveTab((t) => ({
+        ...t,
+        doc: { ...t.doc, layers: [...t.doc.layers, ...missingLayers] },
+      }));
+    }
+
     const nextEntities = [...doc.entities, ...pasted];
     commitDoc(
       nextEntities,
@@ -1166,7 +1190,7 @@ export const App: React.FC = () => {
     if (isTargetBlank) {
       setView(computeFitTransform(pasted));
     }
-  }, [clipboard, currentTab.id, doc.entities, doc.constraints, view.offsetX, view.offsetY, view.zoom, commitDoc, setView, showToast]);
+  }, [clipboard, currentTab.id, doc.entities, doc.constraints, doc.layers, view.offsetX, view.offsetY, view.zoom, updateActiveTab, commitDoc, setView, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedIds.size === 0) return;
